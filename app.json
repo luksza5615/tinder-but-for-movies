@@ -1,0 +1,13 @@
+{
+  "expo": {
+    "name": "Frame",
+    "slug": "frame-movies",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "scheme": "frame",
+    "ios": { "supportsTablet": true, "bundleIdentifier": "com.frame.movies" },
+    "android": { "package": "com.frame.movies" },
+    "web": { "bundler": "metro", "name": "Frame — Find your next favourite", "output": "single" }
+  }
+}

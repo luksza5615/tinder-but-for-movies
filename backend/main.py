@@ -1,0 +1,184 @@
+"""Frame's local-first API. Anonymous bearer tokens isolate device profiles."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+from typing import Literal
+
+from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+from sqlalchemy import JSON, ForeignKey, Integer, String, UniqueConstraint, create_engine, select
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
+
+ROOT = Path(__file__).resolve().parent.parent
+MOVIES = json.loads((Path(__file__).parent / "catalogue.json").read_text(encoding="utf-8"))
+MOVIE_MAP = {m["id"]: m for m in MOVIES}
+GENRES = sorted({g for m in MOVIES for g in m["genres"]})
+DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{ROOT / 'frame.db'}")
+engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {})
+SessionLocal = sessionmaker(engine, expire_on_commit=False)
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Profile(Base):
+    __tablename__ = "profiles"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    preferences: Mapped[dict] = mapped_column(JSON, default=lambda: {"genres": [], "min_rating": 0, "max_runtime": 240})
+
+
+class Vote(Base):
+    __tablename__ = "votes"
+    __table_args__ = (UniqueConstraint("profile_id", "movie_id"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    profile_id: Mapped[int] = mapped_column(ForeignKey("profiles.id"), index=True)
+    movie_id: Mapped[int] = mapped_column(Integer)
+    action: Mapped[str] = mapped_column(String(12))
+
+
+class Event(Base):
+    __tablename__ = "vote_events"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    profile_id: Mapped[int] = mapped_column(ForeignKey("profiles.id"), index=True)
+    movie_id: Mapped[int] = mapped_column(Integer)
+    previous_action: Mapped[str | None] = mapped_column(String(12), nullable=True)
+
+
+Base.metadata.create_all(engine)
+app = FastAPI(title="Frame API", version="0.1.0")
+app.add_middleware(CORSMiddleware, allow_origins=os.getenv("CORS_ORIGINS", "http://localhost:8081,http://localhost:8000,http://127.0.0.1:8000").split(","), allow_methods=["GET", "POST", "PUT", "DELETE"], allow_headers=["Authorization", "Content-Type"])
+
+
+def get_db():
+    with SessionLocal() as db:
+        yield db
+
+
+def get_profile(authorization: str = Header(default=""), db: Session = Depends(get_db)):
+    if not authorization.startswith("Bearer "):
+        raise HTTPException(401, "A device profile is required.")
+    digest = hashlib.sha256(authorization[7:].encode()).hexdigest()
+    profile = db.scalar(select(Profile).where(Profile.token_hash == digest))
+    if profile is None:
+        raise HTTPException(401, "Your profile could not be found.")
+    return profile
+
+
+class Preferences(BaseModel):
+    genres: list[str] = Field(default_factory=list, max_length=20)
+    min_rating: float = Field(default=0, ge=0, le=10)
+    max_runtime: int = Field(default=240, ge=60, le=240)
+
+
+class VoteInput(BaseModel):
+    movie_id: int
+    action: Literal["like", "pass", "watched"]
+
+
+@app.get("/api/health")
+def health():
+    return {"status": "ok", "catalogue_size": len(MOVIES)}
+
+
+@app.post("/api/profiles", status_code=201)
+def create_profile(db: Session = Depends(get_db)):
+    token = secrets.token_urlsafe(32)
+    profile = Profile(token_hash=hashlib.sha256(token.encode()).hexdigest())
+    db.add(profile)
+    db.commit()
+    return {"token": token}
+
+
+@app.get("/api/state")
+def state(profile: Profile = Depends(get_profile), db: Session = Depends(get_db)):
+    votes = db.scalars(select(Vote).where(Vote.profile_id == profile.id).order_by(Vote.id.desc())).all()
+    return {"preferences": profile.preferences, "genres": GENRES, "catalogue_size": len(MOVIES),
+            "votes": [{"movie": MOVIE_MAP[v.movie_id], "action": v.action} for v in votes],
+            "can_undo": db.scalar(select(Event.id).where(Event.profile_id == profile.id).limit(1)) is not None}
+
+
+@app.put("/api/preferences")
+def preferences(value: Preferences, profile: Profile = Depends(get_profile), db: Session = Depends(get_db)):
+    if any(g not in GENRES for g in value.genres):
+        raise HTTPException(422, "Unknown genre.")
+    profile.preferences = value.model_dump()
+    db.commit()
+    return profile.preferences
+
+
+@app.get("/api/recommendations")
+def recommendations(profile: Profile = Depends(get_profile), db: Session = Depends(get_db)):
+    votes = db.scalars(select(Vote).where(Vote.profile_id == profile.id)).all()
+    seen = {v.movie_id for v in votes}
+    affinity: dict[str, float] = {}
+    for vote in votes:
+        for genre in MOVIE_MAP[vote.movie_id]["genres"]:
+            affinity[genre] = affinity.get(genre, 0) + {"like": 1, "pass": -0.3, "watched": 0}[vote.action]
+    prefs = profile.preferences
+    candidates = [m for m in MOVIES if m["id"] not in seen and m["rating"] >= prefs["min_rating"] and m["runtime"] <= prefs["max_runtime"] and (not prefs["genres"] or set(m["genres"]) & set(prefs["genres"]))]
+    def score(movie):
+        # Keep the editorial order for cold start, adapt ordering once taste signals exist.
+        return sum(affinity.get(g, 0) for g in movie["genres"]) * 0.8 + movie["rating"] * 0.05
+    if affinity:
+        candidates.sort(key=score, reverse=True)
+    result = []
+    for m in candidates:
+        favourite = next((g for g in m["genres"] if affinity.get(g, 0) > 0), None)
+        selected = next((g for g in m["genres"] if g in prefs["genres"]), None)
+        reason = f"More {favourite.lower()} to fall for" if favourite else f"For your love of {selected.lower()}" if selected else "A little movie magic, picked for you"
+        result.append({**m, "reason": reason})
+    return result
+
+
+@app.post("/api/votes")
+def vote(value: VoteInput, profile: Profile = Depends(get_profile), db: Session = Depends(get_db)):
+    if value.movie_id not in MOVIE_MAP:
+        raise HTTPException(404, "Movie not found.")
+    current = db.scalar(select(Vote).where(Vote.profile_id == profile.id, Vote.movie_id == value.movie_id))
+    if current and current.action == value.action:
+        return {"ok": True}  # A retried request must not create another undo event.
+    db.add(Event(profile_id=profile.id, movie_id=value.movie_id, previous_action=current.action if current else None))
+    if current:
+        current.action = value.action
+    else:
+        db.add(Vote(profile_id=profile.id, movie_id=value.movie_id, action=value.action))
+    db.commit()
+    return {"ok": True}
+
+
+@app.post("/api/undo")
+def undo(profile: Profile = Depends(get_profile), db: Session = Depends(get_db)):
+    event = db.scalar(select(Event).where(Event.profile_id == profile.id).order_by(Event.id.desc()).limit(1))
+    if event is None:
+        raise HTTPException(409, "Nothing to undo yet.")
+    current = db.scalar(select(Vote).where(Vote.profile_id == profile.id, Vote.movie_id == event.movie_id))
+    if current:
+        if event.previous_action:
+            current.action = event.previous_action
+        else:
+            db.delete(current)
+    db.delete(event)
+    db.commit()
+    return {"movie_id": event.movie_id}
+
+
+@app.delete("/api/history/passes")
+def reset_passes(profile: Profile = Depends(get_profile), db: Session = Depends(get_db)):
+    for value in db.scalars(select(Vote).where(Vote.profile_id == profile.id, Vote.action == "pass")).all():
+        db.delete(value)
+    # Reset invalidates the undo chain. Likes and watched movies stay intact.
+    for event in db.scalars(select(Event).where(Event.profile_id == profile.id)).all():
+        db.delete(event)
+    db.commit()
+    return {"ok": True}
+
+
+# Exported Expo web app and API share one origin for a convenient local launch.
+if (ROOT / "dist").exists():
+    app.mount("/", StaticFiles(directory=ROOT / "dist", html=True), name="web")
