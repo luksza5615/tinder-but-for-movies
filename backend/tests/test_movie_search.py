@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock
 
@@ -35,6 +36,46 @@ def test_screenward_runtime_lookup(monkeypatch, tmp_path):
     assert server.env == {"TMDB_API_KEY": "fixture"}
     monkeypatch.setattr(search.shutil, "which", lambda name: "system-node")
     assert search.screenward_server("fixture").command == str(other_dir / "system-node")
+
+
+def test_managed_installation_diagnostics(monkeypatch, tmp_path, caplog):
+    monkeypatch.setattr(search, "ROOT", tmp_path)
+    monkeypatch.delenv("SCREENWARD_ENTRYPOINT", raising=False)
+    monkeypatch.setattr(search.shutil, "which", lambda name: "node")
+    caplog.set_level(logging.INFO, logger=search.logger.name)
+    runtime = tmp_path / "vendor" / "screenward"
+    entrypoint = runtime / "dist" / "index.js"
+
+    with pytest.raises(search.SearchError):
+        search.screenward_server("private-key")
+    assert f"installation directory missing: {runtime}" in caplog.text
+    assert f"path={entrypoint}, is_file=False" in caplog.text
+    assert "found=True" in caplog.text
+    assert "source=managed" in caplog.text
+
+    entrypoint.parent.mkdir(parents=True)
+    with pytest.raises(search.SearchError):
+        search.screenward_server("private-key")
+    assert f"compiled file is missing: {entrypoint}" in caplog.text
+
+    entrypoint.touch()
+    with pytest.raises(search.SearchError, match="dependencies"):
+        search.screenward_server("private-key")
+    assert "production dependencies missing" in caplog.text
+    (runtime / "node_modules").mkdir()
+    assert search.screenward_server("private-key").args == [str(entrypoint)]
+    assert "private-key" not in caplog.text
+
+
+@pytest.mark.parametrize("old_dir", ["screenward", "screenward-source"])
+def test_previous_installation_still_resolves(monkeypatch, tmp_path, old_dir):
+    monkeypatch.setattr(search, "ROOT", tmp_path)
+    monkeypatch.delenv("SCREENWARD_ENTRYPOINT", raising=False)
+    monkeypatch.setattr(search.shutil, "which", lambda name: "node")
+    entrypoint = tmp_path / ".cache" / old_dir / "dist" / "index.js"
+    entrypoint.parent.mkdir(parents=True)
+    entrypoint.touch()
+    assert search.screenward_server("fixture").args == [str(entrypoint)]
 
 
 def test_mcp_connection_errors_do_not_log_secrets(monkeypatch, tmp_path, caplog):

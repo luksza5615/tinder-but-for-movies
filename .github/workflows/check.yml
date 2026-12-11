@@ -12,10 +12,8 @@ jobs:
         with:
           version: 11
       - uses: astral-sh/setup-uv@v6
-      - run: uv sync --dev --frozen
-      - run: bash scripts/install-screenward.sh
-      - run: uv run --no-sync python -m scripts.check_screenward
-      - run: uv run pytest -q
+      - run: bash scripts/render-build.sh
+      - run: uv run --locked pytest -q
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
       - run: pnpm build:web

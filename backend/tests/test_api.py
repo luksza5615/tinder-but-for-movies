@@ -1,3 +1,5 @@
+from unittest.mock import AsyncMock
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -5,6 +7,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from backend.main import Base, MOVIES, app, get_db
+from backend.movie_search import SearchError
 
 
 @pytest.fixture
@@ -26,6 +29,15 @@ def profile(client):
     response = client.post("/api/profiles")
     assert response.status_code == 201
     return {"Authorization": f"Bearer {response.json()['token']}"}
+
+
+def test_render_startup_checks_mcp_even_before_first_search(monkeypatch):
+    monkeypatch.setenv("RENDER", "true")
+    probe = AsyncMock(side_effect=SearchError(503, "Screenward is missing"))
+    monkeypatch.setattr("backend.main.verify_screenward", probe)
+    with TestClient(app) as client:
+        probe.assert_awaited_once_with()
+        assert client.get("/api/health").json()["status"] == "ok"
 
 
 def test_authentication_and_profile_isolation(client):

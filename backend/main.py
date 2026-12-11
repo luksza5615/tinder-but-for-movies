@@ -1,4 +1,5 @@
 """Frame's local-first API. Anonymous bearer tokens isolate device profiles."""
+from contextlib import asynccontextmanager
 import hashlib
 import json
 import os
@@ -15,7 +16,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
-from backend.movie_search import SearchError, search_movies
+from backend.movie_search import SearchError, search_movies, verify_screenward
 
 ROOT = Path(__file__).resolve().parent.parent
 MOVIES = json.loads((Path(__file__).parent / "catalogue.json").read_text(encoding="utf-8"))
@@ -61,7 +62,20 @@ class Event(Base):
 
 
 Base.metadata.create_all(engine)
-app = FastAPI(title="Frame API", version="0.1.0")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    if os.getenv("RENDER") == "true":
+        try:
+            await verify_screenward()
+        except SearchError:
+            # The probe logs the cause. The curated catalogue can still serve requests.
+            pass
+    yield
+
+
+app = FastAPI(title="Frame API", version="0.1.0", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=os.getenv("CORS_ORIGINS", "http://localhost:8081,http://localhost:8000,http://127.0.0.1:8000").split(","), allow_methods=["GET", "POST", "PUT", "DELETE"], allow_headers=["Authorization", "Content-Type"])
 
 

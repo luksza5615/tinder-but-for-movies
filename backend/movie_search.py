@@ -191,26 +191,82 @@ async def matching_cards(session: ClientSession, plan: SearchPlan, name: str, ar
 
 def screenward_server(tmdb_key: str) -> StdioServerParameters:
     override = os.getenv("SCREENWARD_ENTRYPOINT")
-    runtime = ROOT / ".cache" / "screenward"
-    legacy = ROOT / ".cache" / "screenward-source" / "dist" / "index.js"
-    entrypoint = runtime / "dist" / "index.js"
+    runtime = ROOT / "vendor" / "screenward"
+    source = "managed"
     if override:
         entrypoint = (ROOT / override).resolve()
-    elif not runtime.exists() and legacy.is_file():
-        entrypoint = legacy
+        runtime = entrypoint.parent.parent if entrypoint.parent.name == "dist" else entrypoint.parent
+        source = "SCREENWARD_ENTRYPOINT"
+    else:
+        if not runtime.exists():
+            for name in ("screenward", "screenward-source"):
+                legacy = ROOT / ".cache" / name
+                if (legacy / "dist" / "index.js").is_file():
+                    runtime = legacy
+                    source = "legacy-cache"
+                    break
+        entrypoint = runtime / "dist" / "index.js"
+
     node = shutil.which("node")
     if node is None and BUNDLED_NODE and BUNDLED_NODE.is_file():
         node = str(BUNDLED_NODE)
+    logger.info("Screenward MCP preflight (cwd=%s, root=%s, source=%s, commit=%s)",
+                Path.cwd(), ROOT, source, os.getenv("RENDER_GIT_COMMIT", "local"))
+    logger.info("Screenward Node executable (path=%s, found=%s)", node, node is not None)
+    dependencies = runtime / "node_modules"
+    has_runtime = runtime.is_dir()
+    has_entrypoint = entrypoint.is_file()
+    has_dependencies = dependencies.is_dir()
+    logger.info("Screenward server directory (path=%s, exists=%s)", runtime, has_runtime)
+    logger.info("Screenward entrypoint (path=%s, is_file=%s)", entrypoint, has_entrypoint)
+    logger.info("Screenward dependencies (path=%s, exists=%s)", dependencies, has_dependencies)
     if node is None:
-        logger.error("Screenward unavailable: Node.js executable missing from PATH")
+        logger.error("Screenward MCP preflight failed: Node.js executable missing from PATH")
         raise SearchError(503, "Film search needs Node.js 22.12 or newer. Install it on the backend PATH and restart the backend.")
-    if not entrypoint.is_file():
-        logger.error("Screenward unavailable: missing entrypoint %s", entrypoint)
-        raise SearchError(503, "Screenward's server file is missing. Build Screenward as described in the README or set SCREENWARD_ENTRYPOINT to its built dist/index.js.")
+    if not has_entrypoint:
+        if source == "SCREENWARD_ENTRYPOINT":
+            logger.error("Screenward MCP preflight failed: SCREENWARD_ENTRYPOINT does not point to a file: %s", entrypoint)
+        elif not has_runtime:
+            logger.error("Screenward MCP preflight failed: installation directory missing: %s. "
+                         "Check the Render Build Command and look for [screenward/install] in the build log.", runtime)
+        else:
+            logger.error("Screenward MCP preflight failed: installation exists but compiled file is missing: %s", entrypoint)
+        raise SearchError(503, "Screenward's server file is missing. Check the backend build logs and SCREENWARD_ENTRYPOINT setting.")
+    if source == "managed" and not has_dependencies:
+        logger.error("Screenward MCP preflight failed: production dependencies missing: %s", dependencies)
+        raise SearchError(503, "Screenward's dependencies are missing. Check the backend build logs.")
     return StdioServerParameters(
         command=str(Path(node).resolve()), args=[str(entrypoint)], cwd=entrypoint.parent,
         env={"TMDB_API_KEY": tmdb_key},
     )
+
+
+async def verify_screenward():
+    """Probe the deployed server without sending credentials or making a movie request."""
+    server = screenward_server("offline-check")
+    stage = "spawn"
+    try:
+        logger.info("[screenward/check] spawn node=%s entrypoint=%s cwd=%s",
+                    server.command, server.args[0], server.cwd)
+        async with asyncio.timeout(30), stdio_client(server) as streams, ClientSession(*streams) as session:
+            stage = "initialize"
+            logger.info("[screenward/check] initialize")
+            handshake = await session.initialize()
+            logger.info("[screenward/check] server=%s version=%s protocol=%s",
+                        handshake.serverInfo.name, handshake.serverInfo.version, handshake.protocolVersion)
+            stage = "list_tools"
+            logger.info("[screenward/check] list_tools")
+            tools = await session.list_tools()
+            required = {"advanced_search", "search_by_keyword", "search_movies"}
+            missing = required.difference(tool.name for tool in tools.tools)
+            if missing:
+                raise RuntimeError(f"Screenward is missing search tools: {', '.join(sorted(missing))}")
+            stage = "shutdown"
+    except Exception as exc:
+        # This probe only exchanges MCP metadata. Node's startup stderr goes to the service log.
+        logger.exception("[screenward/check] FAILED stage=%s", stage)
+        raise SearchError(503, "Screenward failed its MCP startup check.") from exc
+    logger.info("Screenward MCP initialized and all three search tools are available.")
 
 
 def _error_types(exc: BaseException) -> set[str]:
@@ -237,8 +293,9 @@ async def search_movies(query: str) -> dict:
             async with asyncio.timeout(30), stdio_client(server, errlog=errlog) as streams, ClientSession(*streams) as session:
                 stage = "initialize"
                 logger.info("Screenward MCP process started, initializing session")
-                await session.initialize()
-                logger.info("Screenward MCP initialized")
+                handshake = await session.initialize()
+                logger.info("Screenward MCP initialized (server=%s, version=%s, protocol=%s)",
+                            handshake.serverInfo.name, handshake.serverInfo.version, handshake.protocolVersion)
                 stage = name
                 movies = await matching_cards(session, plan, name, arguments)
                 stage = "shutdown"

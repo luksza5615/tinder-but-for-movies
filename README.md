@@ -44,7 +44,7 @@ Screenward's discovery tool supports original language, year, genre, minimum rat
    uv run --locked python -m scripts.check_screenward
    ```
 
-   The installer fetches the exact commit, compiles TypeScript with the upstream build lockfile, and installs the separate locked stdio runtime in `.cache/screenward`. Git ignores this directory. The previous manual checkout in `.cache/screenward-source` still works when the managed installation is absent. To use another build, set `SCREENWARD_ENTRYPOINT` to its `dist/index.js`, either absolute or relative to the Frame repository root. On Windows the backend can use the bundled Codex Node executable when Node is missing from PATH. [Pinned Screenward source](https://github.com/Laksh-star/screenward/tree/ab6aaa05670b4edd8b4cfb9b6fc82470978d7323)
+   The installer fetches the pinned commit, compiles TypeScript, and installs the locked production dependencies alongside `vendor/screenward/dist/index.js`. Git ignores this generated directory. Existing installations in `.cache/screenward` and `.cache/screenward-source` still work when the managed directory is absent. To use another build, set `SCREENWARD_ENTRYPOINT` to its entrypoint, either absolute or relative to the repository root. On Windows the backend can use the bundled Codex Node executable when Node is missing from PATH. [Pinned Screenward source](https://github.com/Laksh-star/screenward/tree/ab6aaa05670b4edd8b4cfb9b6fc82470978d7323)
 
 2. Set `OPENROUTER_API_KEY` and the TMDB v3 `TMDB_API_KEY` in the backend environment or project `.env`. By default, `openrouter/free` selects an available free model that supports the search tool. To select a specific free model, set `OPENROUTER_MODEL` to its tool-capable `:free` model ID. Keep both keys server-side. [OpenRouter free models router](https://openrouter.ai/openrouter/free)
 
@@ -52,11 +52,11 @@ Screenward's discovery tool supports original language, year, genre, minimum rat
 
 ## Deploy the FastAPI backend to Render
 
-The original setup relied on a manually compiled, Git-ignored checkout. A fresh Render checkout therefore lacked the JavaScript entrypoint and its Node dependencies. Frame now installs them during the build. At runtime, each interpreted search starts a Node subprocess over stdin/stdout, completes the MCP handshake, calls a search tool and reads movie resources. Only the FastAPI service needs a listening port.
+The Free web service builds Screenward with the backend on every deploy. Each interpreted search starts a Node subprocess over stdio. Only FastAPI listens on a port.
 
-Use the repository's `render.yaml` Blueprint or enter these settings on the existing **Python 3 Web Service**. Leave **Root Directory** blank to use the repository root.
+For a Blueprint-managed service, sync the updated `render.yaml`. For a manually created **Python 3 Web Service**, set the command in **Settings → Build & Deploy** and deploy the commit containing the script. Leave **Root Directory** blank to use the repository root. [Render build commands](https://render.com/docs/deploys#build-command)
 
-- **Build Command** — `uv sync --locked --no-dev && bash scripts/install-screenward.sh && uv run --no-sync python -m scripts.check_screenward`
+- **Build Command** — `bash scripts/render-build.sh`
 - **Start Command** — `uv run --no-sync uvicorn backend.main:app --host 0.0.0.0 --port $PORT`
 - **Health Check Path** — `/api/health`
 - **Runtime versions** — `PYTHON_VERSION=3.11.14` and `NODE_VERSION=24.24.0`.
@@ -67,7 +67,12 @@ This configuration deploys the API. A separately hosted Expo web build needs `EX
 
 Render's Debian runtime supplies Git, Node and npm, and makes uv available to Python services with a root `uv.lock`. The build fetches from GitHub, npm and the Python package index. The running service needs outbound HTTPS to OpenRouter and TMDB. [Render runtime tools](https://render.com/docs/native-runtimes#tools-and-utilities) · [Render uv support](https://render.com/docs/uv-version)
 
-A successful build logs `Screenward MCP initialized and all three search tools are available.` This verifies the actual subprocess and protocol with no external API calls. The health endpoint checks the API and catalogue. To verify credentials and outbound access after deployment, run a film search from Discover. Runtime logs report missing configuration, the selected executable and entrypoint, handshake success, or the failing stage and exception type. Search text, provider error bodies and credentials are excluded from these diagnostics.
+### Diagnosing a deployment
+
+- **Build logs** start with `[render/build]`, the checkout path and the app commit. Look for `[screenward/install]` to see the Node/npm versions, Screenward revision, compilation and installation directory. On failure, the installer prints the stage, command, line and exit code. If a completed build has neither marker, check the service's Build Command and deployed commit.
+- **Runtime logs** include an offline probe when FastAPI starts on Render. It reports the app commit, working directory, selected Node executable, entrypoint source and the presence of the server directory, JavaScript file and dependencies. A missing installation directory points to the build command or its output. An existing directory with a missing `dist/index.js` points to an incomplete installation. If `source=SCREENWARD_ENTRYPOINT` appears, check the override in the service's environment.
+- **MCP verification** runs during both build and Render startup. Look for `Screenward MCP initialized and all three search tools are available.` This confirms that Node started, the handshake succeeded and Screenward advertised the required search tools. On failure, the probe logs the failing stage and Node startup errors. A failed build check stops deployment. If the startup probe fails, the curated catalogue remains available.
+- **Live search** from Discover verifies the OpenRouter and TMDB credentials and outbound access. Search logs show the selected tool and resource count. The offline probe uses a placeholder key and never sends a search query.
 
 ## Android and iOS
 

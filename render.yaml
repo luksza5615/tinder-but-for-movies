@@ -2,7 +2,8 @@ services:
   - type: web
     name: frame-api
     runtime: python
-    buildCommand: uv sync --locked --no-dev && bash scripts/install-screenward.sh && uv run --no-sync python -m scripts.check_screenward
+    plan: free
+    buildCommand: bash scripts/render-build.sh
     startCommand: uv run --no-sync uvicorn backend.main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /api/health
     envVars:
