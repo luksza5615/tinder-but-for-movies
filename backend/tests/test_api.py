@@ -94,3 +94,35 @@ def test_invalid_votes(client):
     headers = profile(client)
     assert client.post("/api/votes", headers=headers, json={"movie_id": -1, "action": "like"}).status_code == 404
     assert client.post("/api/votes", headers=headers, json={"movie_id": MOVIES[0]["id"], "action": "unknown"}).status_code == 422
+
+
+def test_search_auth_validation_and_missing_configuration(client, monkeypatch):
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setenv("TMDB_API_KEY", "fixture")
+    path = "/api/movies/search"
+    assert client.post(path, json={"query": "polskie filmy"}).status_code == 401
+    headers = profile(client)
+    for value in ["  ", "x" * 501]:
+        assert client.post(path, headers=headers, json={"query": value}).status_code == 422
+    response = client.post(path, headers=headers, json={"query": "polskie filmy"})
+    assert response.status_code == 503
+    assert "OPENROUTER_API_KEY" in response.json()["detail"]
+    assert client.get("/api/recommendations", headers=headers).json()
+
+
+def test_search_results_support_persistent_votes_and_undo(client, monkeypatch):
+    movie = {**MOVIES[0], "id": 900001, "title": "Search fixture", "source": "screenward"}
+    async def search(query):
+        assert query == "polskie filmy"
+        return {"movies": [movie], "filters": ["Original language · PL"]}
+    monkeypatch.setattr("backend.main.search_movies", search)
+    a, b = profile(client), profile(client)
+    for _ in range(2):
+        result = client.post("/api/movies/search", headers=a, json={"query": " polskie filmy "})
+        assert result.status_code == 200 and result.json()["movies"] == [movie]
+    client.post("/api/votes", headers=a, json={"movie_id": movie["id"], "action": "like"}).raise_for_status()
+    assert client.get("/api/state", headers=a).json()["votes"] == [{"movie": movie, "action": "like"}]
+    assert client.get("/api/state", headers=b).json()["votes"] == []
+    assert client.get("/api/recommendations", headers=a).json()
+    assert client.post("/api/undo", headers=a).json() == {"movie_id": movie["id"]}
+    assert client.get("/api/state", headers=a).json()["votes"] == []

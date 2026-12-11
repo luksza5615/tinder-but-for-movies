@@ -9,9 +9,13 @@ from typing import Literal
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import JSON, ForeignKey, Integer, String, UniqueConstraint, create_engine, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
+
+from backend.movie_search import SearchError, search_movies
 
 ROOT = Path(__file__).resolve().parent.parent
 MOVIES = json.loads((Path(__file__).parent / "catalogue.json").read_text(encoding="utf-8"))
@@ -24,6 +28,12 @@ SessionLocal = sessionmaker(engine, expire_on_commit=False)
 
 class Base(DeclarativeBase):
     pass
+
+
+class DiscoveredMovie(Base):
+    __tablename__ = "discovered_movies"
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+    card: Mapped[dict] = mapped_column(JSON)
 
 
 class Profile(Base):
@@ -81,6 +91,20 @@ class VoteInput(BaseModel):
     action: Literal["like", "pass", "watched"]
 
 
+class MovieQuery(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    query: str = Field(min_length=1, max_length=500)
+
+
+def voted_movies(db: Session, votes: list[Vote]) -> dict[int, dict]:
+    ids = {v.movie_id for v in votes}
+    cards = {i: MOVIE_MAP[i] for i in ids if i in MOVIE_MAP}
+    if ids:
+        rows = db.execute(select(DiscoveredMovie.id, DiscoveredMovie.card).where(DiscoveredMovie.id.in_(ids)))
+        cards.update((movie_id, card) for movie_id, card in rows)
+    return cards
+
+
 @app.get("/api/health")
 def health():
     return {"status": "ok", "catalogue_size": len(MOVIES)}
@@ -98,8 +122,9 @@ def create_profile(db: Session = Depends(get_db)):
 @app.get("/api/state")
 def state(profile: Profile = Depends(get_profile), db: Session = Depends(get_db)):
     votes = db.scalars(select(Vote).where(Vote.profile_id == profile.id).order_by(Vote.id.desc())).all()
+    cards = voted_movies(db, votes)
     return {"preferences": profile.preferences, "genres": GENRES, "catalogue_size": len(MOVIES),
-            "votes": [{"movie": MOVIE_MAP[v.movie_id], "action": v.action} for v in votes],
+            "votes": [{"movie": cards[v.movie_id], "action": v.action} for v in votes],
             "can_undo": db.scalar(select(Event.id).where(Event.profile_id == profile.id).limit(1)) is not None}
 
 
@@ -115,10 +140,13 @@ def preferences(value: Preferences, profile: Profile = Depends(get_profile), db:
 @app.get("/api/recommendations")
 def recommendations(profile: Profile = Depends(get_profile), db: Session = Depends(get_db)):
     votes = db.scalars(select(Vote).where(Vote.profile_id == profile.id)).all()
+    cards = voted_movies(db, votes)
     seen = {v.movie_id for v in votes}
     affinity: dict[str, float] = {}
     for vote in votes:
-        for genre in MOVIE_MAP[vote.movie_id]["genres"]:
+        for genre in cards[vote.movie_id]["genres"]:
+            if genre == "Science Fiction":
+                genre = "Sci-Fi"
             affinity[genre] = affinity.get(genre, 0) + {"like": 1, "pass": -0.3, "watched": 0}[vote.action]
     prefs = profile.preferences
     candidates = [m for m in MOVIES if m["id"] not in seen and m["rating"] >= prefs["min_rating"] and m["runtime"] <= prefs["max_runtime"] and (not prefs["genres"] or set(m["genres"]) & set(prefs["genres"]))]
@@ -136,9 +164,24 @@ def recommendations(profile: Profile = Depends(get_profile), db: Session = Depen
     return result
 
 
+@app.post("/api/movies/search")
+async def movie_search(value: MovieQuery, profile: Profile = Depends(get_profile), db: Session = Depends(get_db)):
+    try:
+        result = await search_movies(value.query)
+    except SearchError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+    if result["movies"]:
+        insert = sqlite_insert if db.get_bind().dialect.name == "sqlite" else pg_insert
+        rows = [{"id": film["id"], "card": film} for film in sorted(result["movies"], key=lambda m: m["id"])]
+        statement = insert(DiscoveredMovie).values(rows)
+        db.execute(statement.on_conflict_do_update(index_elements=["id"], set_={"card": statement.excluded.card}))
+        db.commit()
+    return result
+
+
 @app.post("/api/votes")
 def vote(value: VoteInput, profile: Profile = Depends(get_profile), db: Session = Depends(get_db)):
-    if value.movie_id not in MOVIE_MAP:
+    if value.movie_id not in MOVIE_MAP and db.get(DiscoveredMovie, value.movie_id) is None:
         raise HTTPException(404, "Movie not found.")
     current = db.scalar(select(Vote).where(Vote.profile_id == profile.id, Vote.movie_id == value.movie_id))
     if current and current.action == value.action:

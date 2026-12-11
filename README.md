@@ -7,6 +7,7 @@ A usable solo movie-discovery app built with **TypeScript, React Native / Expo, 
 - Drag a movie card left to pass or right to save it. Buttons work on every platform; web also supports arrow keys and Z to undo.
 - Persistent watchlist, watched list, title search, and reversible voting.
 - Genre, runtime, and rating filters with empty-state recovery.
+- Natural-language movie search in Discover, with swipeable Screenward results and persistent watchlist actions.
 - Recommendations learn genre affinity from likes and passes. Watched does not imply liked.
 - Movie detail sheets with synopsis, director, cast, and watchlist actions.
 - Responsive desktop layout and mobile bottom navigation.
@@ -29,6 +30,26 @@ Open **http://localhost:8000**. FastAPI serves both the exported frontend and AP
 On Windows, `scripts/start.ps1` starts the built app. `scripts/start.ps1 -Build` also builds it. It detects the bundled Codex Node/pnpm runtime when those tools are not on PATH.
 
 For frontend development, run the API in one terminal and `pnpm web` in another. Expo web uses port 8081 and connects to the API on port 8000 by default.
+
+## Natural-language movie search
+
+In **Discover**, type a request such as **„Zwróć mi polskie filmy z 2025 roku, z oceną powyżej 7/10”** and select **Search films**. The language model interprets the request. FastAPI calls Screenward over MCP and reads each movie resource for the card, poster and credits. You can swipe, save, mark as watched and undo just as in the curated deck. **Back to picks** returns to the curated recommendations.
+
+Screenward's discovery tool supports original language, year, genre, minimum rating and sorting. Frame treats “polskie filmy” as original language `pl` and displays that choice with the results. An explicit production-country restriction is unsupported. “Powyżej 7” excludes exactly 7.0. The deck contains up to ten matches from Screenward's shortlist, and hides titles already rated by the current profile.
+
+1. Install Node.js 22.12+ and build the local Screenward stdio server from the project root. If Screenward is already built elsewhere, set `SCREENWARD_ENTRYPOINT` to its absolute `dist/index.js` path and skip this step. [Screenward project](https://github.com/Laksh-star/screenward)
+
+   ```sh
+   git clone https://github.com/Laksh-star/screenward.git .cache/screenward-source
+   git -C .cache/screenward-source checkout ab6aaa0
+   npm --prefix .cache/screenward-source ci
+   ```
+
+   On Windows, the backend uses the bundled Codex Node.js runtime if Node.js is missing from its PATH. This also works when starting uvicorn directly.
+
+2. Set `OPENROUTER_API_KEY` and the TMDB v3 `TMDB_API_KEY` in the backend environment or project `.env`. By default, `openrouter/free` selects an available free model that supports the search tool. To select a specific free model, set `OPENROUTER_MODEL` to its tool-capable `:free` model ID. Keep both keys server-side. [OpenRouter free models router](https://openrouter.ai/openrouter/free)
+
+3. Run `uv sync` and start the backend with `uv run uvicorn backend.main:app --env-file .env` when using a file. On Windows, `scripts/start.ps1 -Build` builds the frontend and loads the project `.env` automatically. The server starts Screenward on demand.
 
 ## Android and iOS
 
@@ -71,6 +92,6 @@ Backend tests cover profile isolation, authentication, persistence, duplicate-re
 
 This is a local solo MVP. Shared matching is visibly marked as coming later. Before a public release, add managed account authentication, recovery, rate limits, migrations (schema creation currently uses SQLAlchemy `create_all`), operational monitoring, and production hosting. Add session and membership tables for shared matching, keeping session votes distinct from long-term preferences.
 
-The catalogue is deliberately finite. Live TMDB ingestion, streaming availability, trailers, and machine-learning models are not implemented. Review TMDB attribution/licensing and replace the demo catalogue with an authorized data integration before commercial distribution. This product is not endorsed or certified by TMDB.
+The curated deck uses a finite local catalogue. Natural-language search retrieves TMDB metadata through Screenward and stores the returned cards for watchlists. Review TMDB attribution and licensing before commercial distribution. This product is not endorsed or certified by TMDB.
 
 The UI uses React Native's built-in Animated/PanResponder and local React state in this first version. Dedicated animation/server-state libraries and URL routing can be introduced as the app grows. PostgreSQL is supported but only SQLite is exercised by the included tests.

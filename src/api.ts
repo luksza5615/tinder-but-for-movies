@@ -4,10 +4,11 @@ import { Platform } from 'react-native';
 declare const process: { env: { EXPO_PUBLIC_API_URL?: string } };
 
 export type Movie = {
-  id: number; title: string; year: number; rating: number; runtime: number;
+  id: number; title: string; year: number | null; rating: number; runtime: number | null;
   genres: string[]; director: string; cast: string; overview: string;
-  tagline: string; poster: string; backdrop: string; color: string; reason?: string;
+  tagline: string; poster: string; backdrop: string; color: string; reason?: string; source?: 'screenward';
 };
+export type MovieSearch = { filters: string[]; movies: Movie[] };
 export type Action = 'like' | 'pass' | 'watched';
 export type Preferences = { genres: string[]; min_rating: number; max_runtime: number };
 export type State = {
@@ -19,9 +20,9 @@ const base = process.env.EXPO_PUBLIC_API_URL ?? (Platform.OS === 'web' && typeof
 let token: string | null = null;
 let initializing: Promise<void> | null = null;
 
-async function request<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+async function request<T>(path: string, method = 'GET', body?: unknown, timeout = 12000): Promise<T> {
   const abort = new AbortController();
-  const timer = setTimeout(() => abort.abort(), 12000);
+  const timer = setTimeout(() => abort.abort(), timeout);
   try {
     const response = await fetch(`${base}${path}`, {
       method, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
@@ -54,6 +55,7 @@ export const api = {
   },
   state: () => request<State>('/api/state'),
   recommendations: () => request<Movie[]>('/api/recommendations'),
+  searchMovies: (query: string) => request<MovieSearch>('/api/movies/search', 'POST', { query }, 60000),
   vote: (movie: Movie, action: Action) => request('/api/votes', 'POST', { movie_id: movie.id, action }),
   undo: () => request<{ movie_id: number }>('/api/undo', 'POST'),
   preferences: (preferences: Preferences) => request('/api/preferences', 'PUT', preferences),

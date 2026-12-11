@@ -17,4 +17,6 @@ if ($Build -or -not (Test-Path -LiteralPath 'dist\index.html')) {
     if ($LASTEXITCODE -ne 0) { throw 'Web build failed.' }
 }
 Write-Host 'Frame is opening its doors at http://localhost:8000. Press Ctrl+C to stop.'
-& uv run uvicorn backend.main:app --host 127.0.0.1 --port 8000
+$envArgs = @()
+if (Test-Path -LiteralPath '.env') { $envArgs = @('--env-file', '.env') }
+& uv run uvicorn backend.main:app --host 127.0.0.1 --port 8000 @envArgs

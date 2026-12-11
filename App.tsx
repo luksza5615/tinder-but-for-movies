@@ -7,7 +7,7 @@ import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
 import createIconSet from '@expo/vector-icons/createIconSet';
 import FeatherGlyphs from '@expo/vector-icons/build/vendor/react-native-vector-icons/glyphmaps/Feather.json';
-import { Action, api, Movie, poster, Preferences, State } from './src/api';
+import { Action, api, Movie, MovieSearch, poster, Preferences, State } from './src/api';
 
 const C = { bg: '#101113', panel: '#191a1e', line: '#2a2b30', text: '#f4f2ed', muted: '#929297', accent: '#d9fb78', pink: '#f39ba8' };
 declare function require(path: string): number;
@@ -15,6 +15,16 @@ declare function require(path: string): number;
 const Feather = createIconSet(FeatherGlyphs, 'FrameFeather', require('./assets/Feather.ttf'));
 type IconName = React.ComponentProps<typeof Feather>['name'];
 type Tab = 'discover' | 'watchlist' | 'taste';
+type SearchDeck = { query: string; result?: MovieSearch; error?: string };
+
+function movieMeta(movie: Movie, withRuntime = false) {
+  const runtime = withRuntime && movie.runtime ? `${Math.floor(movie.runtime / 60)}h ${movie.runtime % 60}m` : null;
+  return [movie.year, runtime, movie.genres.slice(0, withRuntime ? 2 : 1).join(' / ')].filter(Boolean).join('   ·   ');
+}
+
+function ratingText(movie: Movie) {
+  return movie.source === 'screenward' ? String(movie.rating) : movie.rating.toFixed(1);
+}
 function Icon({ name, size = 20, color = C.muted }: { name: IconName; size?: number; color?: string }) { return <Feather name={name} size={size} color={color} />; }
 function Button({ label, onPress, icon, primary = false, disabled = false, small = false }: { label: string; onPress: () => void; icon?: IconName; primary?: boolean; disabled?: boolean; small?: boolean }) {
   return <Pressable accessibilityRole="button" accessibilityLabel={label} disabled={disabled} onPress={onPress} style={({ pressed }) => [s.button, primary && s.primaryButton, small && { paddingVertical: 10 }, pressed && { opacity: .8 }, disabled && { opacity: .35 }]}>
@@ -27,7 +37,7 @@ function Chip({ text, selected = false, onPress }: { text: string; selected?: bo
 function Artwork({ movie, style }: { movie: Movie; style?: React.ComponentProps<typeof View>['style'] }) {
   const [failed, setFailed] = useState(false);
   return <View style={[{ backgroundColor: movie.color, overflow: 'hidden' }, style]}>
-    {!failed ? <Image source={{ uri: poster(movie) }} style={StyleSheet.absoluteFill} resizeMode="cover" onError={() => setFailed(true)} /> : <View style={s.artFallback}><Icon name="film" size={42} color="#ffffff99" /><Text style={s.fallbackTitle}>{movie.title}</Text></View>}
+    {movie.poster && !failed ? <Image source={{ uri: poster(movie) }} style={StyleSheet.absoluteFill} resizeMode="cover" onError={() => setFailed(true)} /> : <View style={s.artFallback}><Icon name="film" size={42} color="#ffffff99" /><Text style={s.fallbackTitle}>{movie.title}</Text></View>}
   </View>;
 }
 
@@ -38,7 +48,9 @@ function Frame() {
   const desktop = width >= 1050;
   const [tab, setTab] = useState<Tab>('discover');
   const [state, setState] = useState<State | null>(null);
-  const [movies, setMovies] = useState<Movie[]>([]);
+  const [recommendations, setRecommendations] = useState<Movie[]>([]);
+  const [query, setQuery] = useState('');
+  const [searchDeck, setSearchDeck] = useState<SearchDeck | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
@@ -49,14 +61,17 @@ function Frame() {
   const [listFilter, setListFilter] = useState<'like' | 'watched'>('like');
   const [search, setSearch] = useState('');
   const position = useRef(new Animated.ValueXY()).current;
+  const voted = new Set(state?.votes.map(v => v.movie.id));
+  const movies = searchDeck ? (searchDeck.result?.movies ?? []).filter(m => !voted.has(m.id)) : recommendations;
   const movie = movies[0];
+  const searching = !!searchDeck && !searchDeck.result && !searchDeck.error;
   const likes = state?.votes.filter(v => v.action === 'like') ?? [];
   const watched = state?.votes.filter(v => v.action === 'watched') ?? [];
 
   const refresh = useCallback(async (bringBack?: number) => {
     const [nextState, nextMovies] = await Promise.all([api.state(), api.recommendations()]);
     if (bringBack) nextMovies.sort((a, b) => a.id === bringBack ? -1 : b.id === bringBack ? 1 : 0);
-    setState(nextState); setMovies(nextMovies);
+    setState(nextState); setRecommendations(nextMovies);
   }, []);
   const boot = useCallback(async () => {
     setLoading(true); setError('');
@@ -72,6 +87,20 @@ function Frame() {
     try { await task(); } catch (e) { setError((e as Error).message); }
     finally { lock.current = false; setBusy(false); position.setValue({ x: 0, y: 0 }); }
   };
+  const findFilms = () => {
+    const submitted = query.trim();
+    if (!submitted) return;
+    void perform(async () => {
+      setSearchDeck({ query: submitted });
+      try {
+        const result = await api.searchMovies(submitted);
+        setSearchDeck({ query: submitted, result });
+      } catch (e) {
+        setSearchDeck({ query: submitted, error: (e as Error).message });
+      }
+    });
+  };
+  const closeSearch = () => { setSearchDeck(null); setQuery(''); };
   const vote = (action: Action, target = movie) => {
     if (!target) return;
     void perform(async () => {
@@ -93,9 +122,9 @@ function Frame() {
   useEffect(() => {
     if (Platform.OS !== 'web') return;
     const handler = (event: KeyboardEvent) => {
-      if (tab !== 'discover' || filters || details || busy || !movie || ['INPUT', 'TEXTAREA', 'BUTTON'].includes((event.target as HTMLElement)?.tagName)) return;
-      if (event.key === 'ArrowLeft') { event.preventDefault(); vote('pass'); }
-      if (event.key === 'ArrowRight') { event.preventDefault(); vote('like'); }
+      if (tab !== 'discover' || filters || details || busy || ['INPUT', 'TEXTAREA', 'BUTTON'].includes((event.target as HTMLElement)?.tagName)) return;
+      if (movie && event.key === 'ArrowLeft') { event.preventDefault(); vote('pass'); }
+      if (movie && event.key === 'ArrowRight') { event.preventDefault(); vote('like'); }
       if (event.key.toLowerCase() === 'z' && state?.can_undo) undo();
     };
     window.addEventListener('keydown', handler); return () => window.removeEventListener('keydown', handler);
@@ -121,9 +150,26 @@ function Frame() {
       <View style={[s.topbar, !desktop && { paddingHorizontal: 20 }]}>{desktop ? <View style={s.row}><Text style={s.topbarTitle}>{tab === 'discover' ? 'Discover' : tab === 'watchlist' ? 'Watchlist' : 'Your taste'}</Text><Text style={s.topbarSlash}>/</Text><Text style={s.smallMuted}>A little less searching. A lot more watching.</Text></View> : <View style={s.row}><Icon name="aperture" color={C.accent} size={27} /><Text style={[s.brandText, { fontSize: 26 }]}>frame.</Text></View>}<View style={s.soloPill}><View style={s.onlineDot} /><Text style={s.soloText}>Solo mode</Text></View></View>
       {loading ? <View style={s.center}><ActivityIndicator color={C.accent} size="large" /><Text style={s.muted}>Setting the scene…</Text></View> : !state ? <View style={s.center}><Icon name="wifi-off" size={36} /><Text style={s.sectionTitle}>Couldn't load your cinema</Text><Text style={[s.muted, { maxWidth: 400, textAlign: 'center' }]}>{error}</Text><Button label="Try again" primary onPress={() => void boot()} /></View> : <>
         {!!error && <View accessibilityRole="alert" style={s.errorBanner}><Icon name="alert-circle" color={C.pink} /><Text style={[s.smallMuted, { flex: 1, color: C.pink }]}>{error}</Text><Pressable accessibilityLabel="Dismiss error" onPress={() => setError('')}><Icon name="x" /></Pressable></View>}
-        <ScrollView contentContainerStyle={[s.content, !desktop && { padding: 20 }]}>
+        <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={[s.content, !desktop && { padding: 20 }]}>
           {tab === 'discover' && <>
-            <View style={s.pageHeading}><View style={{ flex: 1, minWidth: 220 }}><View style={s.row}><View style={s.tinyLine} /><Text style={s.eyebrow}>THE EVENING EDIT</Text></View><Text style={[s.heading, !desktop && { fontSize: 30 }]}>Find your next favourite<Text style={{ color: C.accent }}>.</Text></Text><Text style={s.muted}>Good films. Gut feelings. One swipe away.</Text></View><View style={desktop ? {} : { marginTop: 12 }}><Button label="Filters" icon="sliders" small onPress={() => setFilters(true)} /></View></View>
+            <View style={s.pageHeading}><View style={{ flex: 1, minWidth: 220 }}><View style={s.row}><View style={s.tinyLine} /><Text style={s.eyebrow}>THE EVENING EDIT</Text></View><Text style={[s.heading, !desktop && { fontSize: 30 }]}>Find your next favourite movie<Text style={{ color: C.accent }}>.</Text></Text><Text style={s.muted}>Good films. Gut feelings. One swipe away.</Text></View>{!searchDeck && <View style={desktop ? {} : { marginTop: 12 }}><Button label="Filters" icon="sliders" small onPress={() => setFilters(true)} /></View>}</View>
+            <View style={s.filmSearch}>
+              <View style={[s.searchBox, { flex: 1 }]}>
+                <Icon name="search" size={18} />
+                <TextInput accessibilityLabel="Describe the movies you want to find" placeholder="Polish films from 2025 rated above 7…" placeholderTextColor={C.muted}
+                  value={query} onChangeText={setQuery} maxLength={500} returnKeyType="search" onSubmitEditing={findFilms}
+                  style={[s.searchInput, { flex: 1, minWidth: 0 }]} />
+              </View>
+              <Button label="Search films" primary disabled={busy || !query.trim()} onPress={findFilms} />
+            </View>
+            {searchDeck && <View style={s.searchSummary}>
+              <View style={{ flex: 1 }}><Text style={s.panelTitle}>{searchDeck.query}</Text>
+                {!!searchDeck.result && <Text accessibilityLiveRegion="polite" style={s.panelDescription}>
+                  {[...searchDeck.result.filters, `${movies.length} to explore`].join('   ·   ')}
+                </Text>}
+              </View>
+              <Button label="Back to picks" small disabled={busy} onPress={closeSearch} />
+            </View>}
             <View style={[s.discovery, !desktop && { flexDirection: 'column', gap: 30 }]}>
               <View style={s.deckColumn}>
                 <View style={[s.deck, { width: Math.min(desktop ? 400 : width - 48, 420), height: desktop ? Math.min(510, Math.max(390, height - 345)) : Math.min(460, Math.max(300, height - 450)) }]}>
@@ -131,11 +177,16 @@ function Frame() {
                     <Animated.View {...pan.panHandlers} style={[s.movieCard, { transform: [{ translateX: position.x }, { translateY: position.y }, { rotate: position.x.interpolate({ inputRange: [-300, 0, 300], outputRange: ['-14deg', '0deg', '14deg'] }) }] }]}>
                       <Artwork key={movie.id} movie={movie} style={StyleSheet.absoluteFill} />
                       <LinearGradient colors={['#00000022', '#00000000', '#10111344', '#101113f5']} locations={[0, .35, .52, 1]} style={StyleSheet.absoluteFill} />
-                      <View style={s.cardTop}><View style={s.forYouPill}><Icon name="zap" size={12} color={C.accent} /><Text style={s.forYouText}>PICKED FOR YOU</Text></View><View style={s.rating}><Icon name="star" size={13} color={C.accent} /><Text style={s.ratingText}>{movie.rating.toFixed(1)}</Text></View></View>
+                      <View style={s.cardTop}><View style={s.forYouPill}><Icon name="zap" size={12} color={C.accent} /><Text style={s.forYouText}>{searchDeck ? 'SCREENWARD' : 'PICKED FOR YOU'}</Text></View><View style={s.rating}><Icon name="star" size={13} color={C.accent} /><Text style={s.ratingText}>{ratingText(movie)}</Text></View></View>
                       <Animated.View pointerEvents="none" style={[s.swipeStamp, { left: 25, borderColor: C.accent, opacity: position.x.interpolate({ inputRange: [0, 90], outputRange: [0, 1], extrapolate: 'clamp' }), transform: [{ rotate: '-14deg' }] }]}><Text style={[s.stampText, { color: C.accent }]}>WATCH IT</Text></Animated.View>
                       <Animated.View pointerEvents="none" style={[s.swipeStamp, { right: 25, borderColor: C.pink, opacity: position.x.interpolate({ inputRange: [-90, 0], outputRange: [1, 0], extrapolate: 'clamp' }), transform: [{ rotate: '14deg' }] }]}><Text style={[s.stampText, { color: C.pink }]}>PASS</Text></Animated.View>
-                      <View style={s.cardBottom}><Text style={s.cardReason}><Icon name="star" size={12} color={C.accent} /> {movie.reason}</Text><Text style={[s.movieTitle, movie.title.length > 25 && { fontSize: 30 }]}>{movie.title}</Text><Text style={s.movieMeta}>{movie.year}   ·   {Math.floor(movie.runtime / 60)}h {movie.runtime % 60}m   ·   {movie.genres.slice(0, 2).join(' / ')}</Text><View style={s.cardDivider} /><View style={s.cardFooter}><Text numberOfLines={1} style={s.director}>A film by {movie.director}</Text><Pressable accessibilityRole="button" accessibilityLabel={`Details about ${movie.title}`} onPress={() => setDetails(movie)} style={s.infoButton}><Icon name="info" size={21} color={C.text} /></Pressable></View></View>
-                    </Animated.View></> : <View style={s.emptyDeck}><View style={s.emptyIcon}><Icon name="check" size={35} color={C.accent} /></View><Text style={s.sectionTitle}>That's a wrap.</Text><Text style={[s.muted, { textAlign: 'center' }]}>{state.preferences.genres.length || state.preferences.min_rating > 0 || state.preferences.max_runtime < 240 ? 'No more films fit these filters. Try opening up your options.' : 'You’ve explored this collection. Revisit your passes or pick something from your watchlist.'}</Text><Button label="Adjust filters" icon="sliders" onPress={() => setFilters(true)} /><Button label="Revisit passed films" disabled={busy || !state.votes.some(v => v.action === 'pass')} onPress={() => void perform(async () => { await api.resetPasses(); await refresh(); })} /></View>}
+                      <View style={s.cardBottom}>{!!movie.reason && <Text style={s.cardReason}><Icon name="star" size={12} color={C.accent} /> {movie.reason}</Text>}<Text style={[s.movieTitle, movie.title.length > 25 && { fontSize: 30 }]}>{movie.title}</Text><Text style={s.movieMeta}>{movieMeta(movie, true)}</Text><View style={s.cardDivider} /><View style={s.cardFooter}><Text numberOfLines={1} style={s.director}>{movie.director ? `A film by ${movie.director}` : ''}</Text><Pressable accessibilityRole="button" accessibilityLabel={`Details about ${movie.title}`} onPress={() => setDetails(movie)} style={s.infoButton}><Icon name="info" size={21} color={C.text} /></Pressable></View></View>
+                    </Animated.View></> : searchDeck ? <View style={s.emptyDeck}>
+                      {searching ? <><ActivityIndicator size="large" color={C.accent} /><Text style={s.muted}>Searching for films…</Text></>
+                        : searchDeck.error ? <><Icon name="alert-circle" size={30} color={C.pink} /><Text accessibilityRole="alert" style={s.emptySearchText}>{searchDeck.error}</Text></>
+                        : <><Icon name="film" size={30} color={C.accent} /><Text style={s.sectionTitle}>{searchDeck.result?.movies.length ? 'All caught up.' : 'No films found.'}</Text>
+                          <Text style={s.emptySearchText}>{searchDeck.result?.movies.length ? 'You’ve already rated these films.' : 'Try a different year, genre or rating.'}</Text></>}
+                    </View> : <View style={s.emptyDeck}><View style={s.emptyIcon}><Icon name="check" size={35} color={C.accent} /></View><Text style={s.sectionTitle}>That's a wrap.</Text><Text style={[s.muted, { textAlign: 'center' }]}>{state.preferences.genres.length || state.preferences.min_rating > 0 || state.preferences.max_runtime < 240 ? 'No more films fit these filters. Try opening up your options.' : 'You’ve explored this collection. Revisit your passes or pick something from your watchlist.'}</Text><Button label="Adjust filters" icon="sliders" onPress={() => setFilters(true)} /><Button label="Revisit passed films" disabled={busy || !state.votes.some(v => v.action === 'pass')} onPress={() => void perform(async () => { await api.resetPasses(); await refresh(); })} /></View>}
                 </View>
                 <View style={s.actions}>
                   <ActionButton icon="rotate-ccw" label="Undo" color="#bdada0" onPress={undo} disabled={busy || !state.can_undo} />
@@ -146,16 +197,16 @@ function Frame() {
                 {desktop && <View style={[s.row, { justifyContent: 'center', marginTop: 19 }]}><Text style={s.key}>←</Text><Text style={s.hint}>pass</Text><Text style={[s.key, { marginLeft: 12 }]}>→</Text><Text style={s.hint}>watch it</Text><Text style={[s.key, { marginLeft: 12 }]}>Z</Text><Text style={s.hint}>undo</Text></View>}
               </View>
               <View style={[s.rightColumn, !desktop && { width: '100%', maxWidth: 520, alignSelf: 'center' }]}>
-                <View style={s.tasteCard}><View style={s.row}><Icon name="sliders" size={17} color={C.accent} /><Text style={s.panelTitle}>Tonight's mood</Text></View><Text style={s.panelDescription}>Follow a feeling. We'll find the film.</Text><View style={s.chips}>{['Sci-Fi', 'Comedy', 'Thriller', 'Romance', 'Adventure', 'Animation'].map(g => <Chip key={g} text={g} selected={state.preferences.genres.includes(g)} onPress={busy ? undefined : () => quickGenre(g)} />)}</View><Pressable accessibilityRole="button" onPress={() => setFilters(true)} style={[s.row, { marginTop: 23 }]}><Text style={s.accentLink}>Fine-tune your picks</Text><Icon name="arrow-up-right" size={15} color={C.accent} /></Pressable></View>
-                <View style={s.nextSection}><View style={[s.row, { justifyContent: 'space-between' }]}><Text style={s.panelTitle}>Coming up</Text><Text style={s.smallMuted}>{Math.max(0, movies.length - 1)} more</Text></View>{movies.slice(1, 4).map(next => <Pressable key={next.id} accessibilityRole="button" accessibilityLabel={`Preview ${next.title}`} onPress={() => setDetails(next)} style={s.nextMovie}><Artwork movie={next} style={s.miniPoster} /><View style={{ flex: 1 }}><Text numberOfLines={2} style={s.nextTitle}>{next.title}</Text><Text style={s.nextMeta}>{next.year} · {next.genres[0]}</Text></View><Icon name="chevron-right" size={16} /></Pressable>)}{movies.length < 2 && <Text style={s.panelDescription}>A fresh mood might reveal something new.</Text>}</View>
-                <View style={s.tasteNote}><Icon name="heart" size={17} color={C.muted} /><Text style={s.noteText}>Every like helps us get to know your kind of cinema.</Text></View>
+                {!searchDeck && <View style={s.tasteCard}><View style={s.row}><Icon name="sliders" size={17} color={C.accent} /><Text style={s.panelTitle}>Tonight's mood</Text></View><Text style={s.panelDescription}>Follow a feeling. We'll find the film.</Text><View style={s.chips}>{['Sci-Fi', 'Comedy', 'Thriller', 'Romance', 'Adventure', 'Animation'].map(g => <Chip key={g} text={g} selected={state.preferences.genres.includes(g)} onPress={busy ? undefined : () => quickGenre(g)} />)}</View><Pressable accessibilityRole="button" onPress={() => setFilters(true)} style={[s.row, { marginTop: 23 }]}><Text style={s.accentLink}>Fine-tune your picks</Text><Icon name="arrow-up-right" size={15} color={C.accent} /></Pressable></View>}
+                {(!searchDeck || movies.length > 1) && <View style={s.nextSection}><View style={[s.row, { justifyContent: 'space-between' }]}><Text style={s.panelTitle}>Coming up</Text><Text style={s.smallMuted}>{Math.max(0, movies.length - 1)} more</Text></View>{movies.slice(1, 4).map(next => <Pressable key={next.id} accessibilityRole="button" accessibilityLabel={`Preview ${next.title}`} onPress={() => setDetails(next)} style={s.nextMovie}><Artwork movie={next} style={s.miniPoster} /><View style={{ flex: 1 }}><Text numberOfLines={2} style={s.nextTitle}>{next.title}</Text><Text style={s.nextMeta}>{movieMeta(next)}</Text></View><Icon name="chevron-right" size={16} /></Pressable>)}{!searchDeck && movies.length < 2 && <Text style={s.panelDescription}>A fresh mood might reveal something new.</Text>}</View>}
+                {!searchDeck && <View style={s.tasteNote}><Icon name="heart" size={17} color={C.muted} /><Text style={s.noteText}>Every like helps us get to know your kind of cinema.</Text></View>}
               </View>
             </View>
           </>}
           {tab === 'watchlist' && <>
             <View style={s.pageHeading}><View style={{ flex: 1, minWidth: 220 }}><Text style={s.eyebrow}>SAVED FOR A GOOD NIGHT</Text><Text style={s.heading}>Your watchlist<Text style={{ color: C.accent }}>.</Text></Text><Text style={s.muted}>The ones that caught your eye. All in one place.</Text></View></View>
             <View style={s.listTools}><View style={s.row}><Chip text={`To watch · ${likes.length}`} selected={listFilter === 'like'} onPress={() => setListFilter('like')} /><Chip text={`Watched · ${watched.length}`} selected={listFilter === 'watched'} onPress={() => setListFilter('watched')} /></View><View style={s.searchBox}><Icon name="search" size={17} /><TextInput accessibilityLabel="Search your watchlist" placeholder="Find a film…" placeholderTextColor={C.muted} value={search} onChangeText={setSearch} style={s.searchInput} /></View></View>
-            <View style={s.movieGrid}>{state.votes.filter(v => v.action === listFilter && v.movie.title.toLowerCase().includes(search.toLowerCase())).map(v => <Pressable key={v.movie.id} accessibilityRole="button" accessibilityLabel={`Details about ${v.movie.title}`} onPress={() => setDetails(v.movie)} style={[s.savedMovie, { width: desktop ? '22.5%' : width > 650 ? '30%' : '47%' }]}><Artwork movie={v.movie} style={s.savedPoster} /><View style={s.savedRating}><Icon name="star" size={11} color={C.accent} /><Text style={s.savedRatingText}>{v.movie.rating.toFixed(1)}</Text></View><Text numberOfLines={2} style={s.savedTitle}>{v.movie.title}</Text><Text style={s.smallMuted}>{v.movie.year} · {v.movie.genres[0]}</Text></Pressable>)}</View>
+            <View style={s.movieGrid}>{state.votes.filter(v => v.action === listFilter && v.movie.title.toLowerCase().includes(search.toLowerCase())).map(v => <Pressable key={v.movie.id} accessibilityRole="button" accessibilityLabel={`Details about ${v.movie.title}`} onPress={() => setDetails(v.movie)} style={[s.savedMovie, { width: desktop ? '22.5%' : width > 650 ? '30%' : '47%' }]}><Artwork movie={v.movie} style={s.savedPoster} /><View style={s.savedRating}><Icon name="star" size={11} color={C.accent} /><Text style={s.savedRatingText}>{ratingText(v.movie)}</Text></View><Text numberOfLines={2} style={s.savedTitle}>{v.movie.title}</Text><Text style={s.smallMuted}>{movieMeta(v.movie)}</Text></Pressable>)}</View>
             {!state.votes.some(v => v.action === listFilter && v.movie.title.toLowerCase().includes(search.toLowerCase())) && <View style={s.listEmpty}><Icon name={search ? 'search' : 'bookmark'} size={38} color={C.accent} /><Text style={s.sectionTitle}>{search ? 'No films found' : listFilter === 'like' ? 'Your next movie night starts here.' : 'A story for every evening.'}</Text><Text style={s.muted}>{search ? 'Try another title.' : listFilter === 'like' ? 'Like a film in Discover to save it for later.' : 'Mark films as seen to keep track of what you’ve watched.'}</Text>{!search && <Button label="Discover films" primary onPress={() => setTab('discover')} />}</View>}
           </>}
           {tab === 'taste' && <>
@@ -165,7 +216,7 @@ function Frame() {
             <View style={s.deviceNote}><Icon name="smartphone" size={22} /><View style={{ flex: 1 }}><Text style={s.panelTitle}>Your own little cinema</Text><Text style={s.panelDescription}>Your picks are saved for this device. Account sync and shared movie nights are coming in a future version.</Text></View></View>
             <Button label="Revisit passed films" icon="rotate-ccw" disabled={busy || !state.votes.some(v => v.action === 'pass')} onPress={() => void perform(async () => { await api.resetPasses(); await refresh(); setToast('Passed films are back in Discover.'); })} />
           </>}
-          <View style={s.footer}><View style={s.row}><Icon name="aperture" size={14} color={C.muted} /><Text style={s.footerText}>A little movie magic, every day.</Text></View><Pressable accessibilityRole="link" onPress={() => void Linking.openURL('https://www.themoviedb.org')}><Text style={s.footerText}>Curated demo · Artwork by TMDB ↗</Text></Pressable></View>
+          <View style={s.footer}><View style={s.row}><Icon name="aperture" size={14} color={C.muted} /><Text style={s.footerText}>A little movie magic, every day.</Text></View><Pressable accessibilityRole="link" onPress={() => void Linking.openURL('https://www.themoviedb.org')}><Text style={s.footerText}>Movie data and artwork by TMDB ↗</Text></Pressable></View>
           {tab === 'taste' && <Text style={[s.footerText, { marginTop: 12 }]}>This product uses the TMDB API but is not endorsed or certified by TMDB. Catalogue ratings are sample editorial data.</Text>}
         </ScrollView>
       </>}
@@ -174,7 +225,7 @@ function Frame() {
   </View>
   {!!toast && <View pointerEvents="none" accessibilityLiveRegion="polite" style={[s.toast, !desktop && { bottom: 90 }]}><Icon name="check-circle" size={18} color={C.accent} /><Text style={s.toastText}>{toast}</Text></View>}
   <Modal visible={filters} transparent animationType="fade" onRequestClose={() => setFilters(false)}><View style={s.modalBackdrop}><View style={s.modalPanel}><View style={s.modalHeader}><Text style={s.sectionTitle}>Set the scene</Text><Pressable accessibilityRole="button" accessibilityLabel="Close filters" onPress={() => setFilters(false)} style={s.closeButton}><Icon name="x" color={C.text} /></Pressable></View><ScrollView>{state && <PreferenceForm preferences={state.preferences} genres={state.genres} busy={busy} onSave={savePreferences} />}</ScrollView></View></View></Modal>
-  <Modal visible={!!details} transparent animationType="fade" onRequestClose={() => setDetails(null)}><View style={s.modalBackdrop}>{details && <View style={[s.modalPanel, { padding: 0 }]}><ScrollView><View style={s.detailHero}><Artwork key={details.id} movie={details} style={StyleSheet.absoluteFill} /><LinearGradient colors={['transparent', C.panel]} style={StyleSheet.absoluteFill} /><Pressable accessibilityRole="button" accessibilityLabel="Close movie details" onPress={() => setDetails(null)} style={[s.closeButton, s.detailClose]}><Icon name="x" color={C.text} /></Pressable><View style={s.detailHeroText}><Text style={s.detailTitle}>{details.title}</Text><Text style={s.movieMeta}>{details.year}  ·  {details.runtime} min  ·  ★ {details.rating}</Text></View></View><View style={s.detailBody}><View style={s.chips}>{details.genres.map(g => <Chip key={g} text={g} />)}</View><Text style={s.tagline}>{details.tagline}</Text><Text style={s.overview}>{details.overview}</Text><Text style={s.detailLabel}>DIRECTOR</Text><Text style={s.detailValue}>{details.director}</Text><Text style={s.detailLabel}>STARRING</Text><Text style={s.detailValue}>{details.cast}</Text><View style={[s.row, { marginTop: 26, flexWrap: 'wrap' }]}><Button label={state?.votes.some(v => v.movie.id === details.id && v.action === 'like') ? 'Saved to watchlist' : 'Add to watchlist'} icon="heart" primary disabled={busy || state?.votes.some(v => v.movie.id === details.id && v.action === 'like')} onPress={() => vote('like', details)} /><Button label={state?.votes.some(v => v.movie.id === details.id && v.action === 'watched') ? 'Already watched' : 'Seen it'} icon="check" disabled={busy || state?.votes.some(v => v.movie.id === details.id && v.action === 'watched')} onPress={() => vote('watched', details)} /></View>{state?.votes.some(v => v.movie.id === details.id && v.action === 'like') && <Pressable accessibilityRole="button" disabled={busy} onPress={() => vote('pass', details)} style={{ marginTop: 20 }}><Text style={s.smallMuted}>Remove from watchlist</Text></Pressable>}{!!error && <Text accessibilityRole="alert" style={{ color: C.pink, marginTop: 15 }}>{error}</Text>}</View></ScrollView></View>}</View></Modal>
+  <Modal visible={!!details} transparent animationType="fade" onRequestClose={() => setDetails(null)}><View style={s.modalBackdrop}>{details && <View style={[s.modalPanel, { padding: 0 }]}><ScrollView><View style={s.detailHero}><Artwork key={details.id} movie={details} style={StyleSheet.absoluteFill} /><LinearGradient colors={['transparent', C.panel]} style={StyleSheet.absoluteFill} /><Pressable accessibilityRole="button" accessibilityLabel="Close movie details" onPress={() => setDetails(null)} style={[s.closeButton, s.detailClose]}><Icon name="x" color={C.text} /></Pressable><View style={s.detailHeroText}><Text style={s.detailTitle}>{details.title}</Text><Text style={s.movieMeta}>{[details.year, details.runtime && `${details.runtime} min`, `★ ${ratingText(details)}`].filter(Boolean).join('  ·  ')}</Text></View></View><View style={s.detailBody}><View style={s.chips}>{details.genres.map(g => <Chip key={g} text={g} />)}</View>{!!details.tagline && <Text style={s.tagline}>{details.tagline}</Text>}<Text style={s.overview}>{details.overview}</Text>{!!details.director && <><Text style={s.detailLabel}>DIRECTOR</Text><Text style={s.detailValue}>{details.director}</Text></>}{!!details.cast && <><Text style={s.detailLabel}>STARRING</Text><Text style={s.detailValue}>{details.cast}</Text></>}<View style={[s.row, { marginTop: 26, flexWrap: 'wrap' }]}><Button label={state?.votes.some(v => v.movie.id === details.id && v.action === 'like') ? 'Saved to watchlist' : 'Add to watchlist'} icon="heart" primary disabled={busy || state?.votes.some(v => v.movie.id === details.id && v.action === 'like')} onPress={() => vote('like', details)} /><Button label={state?.votes.some(v => v.movie.id === details.id && v.action === 'watched') ? 'Already watched' : 'Seen it'} icon="check" disabled={busy || state?.votes.some(v => v.movie.id === details.id && v.action === 'watched')} onPress={() => vote('watched', details)} /></View>{state?.votes.some(v => v.movie.id === details.id && v.action === 'like') && <Pressable accessibilityRole="button" disabled={busy} onPress={() => vote('pass', details)} style={{ marginTop: 20 }}><Text style={s.smallMuted}>Remove from watchlist</Text></Pressable>}{!!error && <Text accessibilityRole="alert" style={{ color: C.pink, marginTop: 15 }}>{error}</Text>}</View></ScrollView></View>}</View></Modal>
   </SafeAreaView>;
 }
 
@@ -189,6 +240,9 @@ function PreferenceForm({ preferences, genres, busy, onSave }: { preferences: Pr
 }
 
 const s = StyleSheet.create({
+  filmSearch: { flexDirection: 'row', gap: 10, marginBottom: 22 },
+  searchSummary: { flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 22 },
+  emptySearchText: { color: C.muted, fontSize: 14, lineHeight: 23, textAlign: 'center' },
   root: { flex: 1, backgroundColor: C.bg }, shell: { flex: 1, flexDirection: 'row' }, main: { flex: 1, minWidth: 0 },
   sidebar: { width: 232, borderRightWidth: 1, borderColor: C.line, paddingHorizontal: 22, paddingTop: 34, paddingBottom: 24, backgroundColor: '#141517' },
   brand: { flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 55, paddingLeft: 10 }, brandMark: { backgroundColor: C.accent, width: 38, height: 38, borderRadius: 12, alignItems: 'center', justifyContent: 'center' }, brandText: { color: C.text, fontSize: 34, fontWeight: '800', letterSpacing: -1.6 },
