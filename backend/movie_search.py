@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import date
+import logging
 import os
 from pathlib import Path
 import re
@@ -14,7 +15,7 @@ from pydantic import AnyUrl, BaseModel, ConfigDict, Field, model_validator
 
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_ENTRYPOINT = ROOT / ".cache" / "screenward-source" / "dist" / "index.js"
+logger = logging.getLogger("uvicorn.error.screenward")
 BUNDLED_NODE = (
     Path.home() / ".cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node.exe"
     if os.name == "nt" else None
@@ -182,32 +183,60 @@ async def matching_cards(session: ClientSession, plan: SearchPlan, name: str, ar
 
 
 def screenward_server(tmdb_key: str) -> StdioServerParameters:
-    entrypoint = Path(os.getenv("SCREENWARD_ENTRYPOINT") or DEFAULT_ENTRYPOINT)
+    override = os.getenv("SCREENWARD_ENTRYPOINT")
+    runtime = ROOT / ".cache" / "screenward"
+    legacy = ROOT / ".cache" / "screenward-source" / "dist" / "index.js"
+    entrypoint = runtime / "dist" / "index.js"
+    if override:
+        entrypoint = (ROOT / override).resolve()
+    elif not runtime.exists() and legacy.is_file():
+        entrypoint = legacy
     node = shutil.which("node")
     if node is None and BUNDLED_NODE and BUNDLED_NODE.is_file():
         node = str(BUNDLED_NODE)
     if node is None:
+        logger.error("Screenward unavailable: Node.js executable missing from PATH")
         raise SearchError(503, "Film search needs Node.js 22.12 or newer. Install it on the backend PATH and restart the backend.")
     if not entrypoint.is_file():
+        logger.error("Screenward unavailable: missing entrypoint %s", entrypoint)
         raise SearchError(503, "Screenward's server file is missing. Build Screenward as described in the README or set SCREENWARD_ENTRYPOINT to its built dist/index.js.")
-    return StdioServerParameters(command=node, args=[str(entrypoint.resolve())], env={"TMDB_API_KEY": tmdb_key})
+    return StdioServerParameters(
+        command=str(Path(node).resolve()), args=[str(entrypoint)], cwd=entrypoint.parent,
+        env={"TMDB_API_KEY": tmdb_key},
+    )
+
+
+def _error_types(exc: BaseException) -> set[str]:
+    if isinstance(exc, BaseExceptionGroup):
+        return {name for nested in exc.exceptions for name in _error_types(nested)}
+    return {type(exc).__name__}
 
 
 async def search_movies(query: str) -> dict:
     api_key, tmdb_key = os.getenv("OPENROUTER_API_KEY"), os.getenv("TMDB_API_KEY")
     if not api_key or not tmdb_key:
         missing = [name for name in ("OPENROUTER_API_KEY", "TMDB_API_KEY") if not os.getenv(name)]
+        logger.warning("Film search unavailable: missing %s", ", ".join(missing))
         raise SearchError(503, f"To enable film search, set {' and '.join(missing)} in the backend environment.")
     server = screenward_server(tmdb_key)
     plan = await interpret(query, api_key)
     name, arguments = plan.screenward_call()
+    stage = "spawn"
+    logger.info("Starting Screenward MCP over stdio (node=%s, entrypoint=%s)", server.command, server.args[0])
     try:
-        async with asyncio.timeout(30), stdio_client(server) as (reader, writer), ClientSession(reader, writer) as session:
-            await session.initialize()
-            movies = await matching_cards(session, plan, name, arguments)
+        # Upstream errors can contain TMDB URLs with API keys in the query string.
+        with open(os.devnull, "w") as errlog:
+            async with asyncio.timeout(30), stdio_client(server, errlog=errlog) as streams, ClientSession(*streams) as session:
+                stage = "initialize"
+                await session.initialize()
+                logger.info("Screenward MCP initialized")
+                stage = name
+                movies = await matching_cards(session, plan, name, arguments)
+                stage = "shutdown"
     except TimeoutError as exc:
+        logger.warning("Screenward MCP timed out (stage=%s)", stage)
         raise SearchError(504, "Screenward timed out. Try your search again.") from exc
     except Exception as exc:
-        # MCP transports can wrap protocol and resource errors in an ExceptionGroup.
+        logger.error("Screenward MCP failed (stage=%s, errors=%s)", stage, ", ".join(sorted(_error_types(exc))))
         raise SearchError(502, "Screenward could not retrieve these films. Check its connection and TMDB key.") from exc
     return {"filters": plan.labels(), "movies": movies}

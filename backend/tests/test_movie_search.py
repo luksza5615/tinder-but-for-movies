@@ -1,5 +1,6 @@
 import asyncio
 import json
+from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock
 
 import httpx
@@ -12,7 +13,11 @@ from backend import movie_search as search
 def test_screenward_runtime_lookup(monkeypatch, tmp_path):
     entrypoint = tmp_path / "index.js"
     bundled = tmp_path / "node.exe"
-    monkeypatch.setenv("SCREENWARD_ENTRYPOINT", str(entrypoint))
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    monkeypatch.chdir(other_dir)
+    monkeypatch.setattr(search, "ROOT", tmp_path)
+    monkeypatch.setenv("SCREENWARD_ENTRYPOINT", "index.js")
     monkeypatch.setattr(search, "BUNDLED_NODE", bundled)
     monkeypatch.setattr(search.shutil, "which", lambda name: None)
     with pytest.raises(search.SearchError, match="Node.js"):
@@ -26,8 +31,33 @@ def test_screenward_runtime_lookup(monkeypatch, tmp_path):
     server = search.screenward_server("fixture")
     assert server.command == str(bundled)
     assert server.args == [str(entrypoint.resolve())]
+    assert server.cwd == entrypoint.parent
+    assert server.env == {"TMDB_API_KEY": "fixture"}
     monkeypatch.setattr(search.shutil, "which", lambda name: "system-node")
-    assert search.screenward_server("fixture").command == "system-node"
+    assert search.screenward_server("fixture").command == str(other_dir / "system-node")
+
+
+def test_mcp_connection_errors_do_not_log_secrets(monkeypatch, tmp_path, caplog):
+    entrypoint = tmp_path / "index.js"
+    entrypoint.touch()
+    monkeypatch.setenv("SCREENWARD_ENTRYPOINT", str(entrypoint))
+    monkeypatch.setenv("TMDB_API_KEY", "tmdb-secret")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "router-secret")
+    monkeypatch.setattr(search.shutil, "which", lambda name: "node")
+    monkeypatch.setattr(search, "interpret", AsyncMock(return_value=search.SearchPlan(title="private query")))
+
+    @asynccontextmanager
+    async def broken_connection(server, errlog):
+        print("tmdb-secret", file=errlog)
+        raise ExceptionGroup("router-secret", [ConnectionError("private query tmdb-secret")])
+        yield
+
+    monkeypatch.setattr(search, "stdio_client", broken_connection)
+    with pytest.raises(search.SearchError) as error:
+        asyncio.run(search.search_movies("private query"))
+    assert error.value.status == 502
+    assert "stage=spawn, errors=ConnectionError" in caplog.text
+    assert all(value not in caplog.text for value in ("tmdb-secret", "router-secret", "private query"))
 
 
 @pytest.mark.parametrize("model", [None, "example/model:free"])

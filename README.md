@@ -37,19 +37,37 @@ In **Discover**, type a request such as **„Zwróć mi polskie filmy z 2025 rok
 
 Screenward's discovery tool supports original language, year, genre, minimum rating and sorting. Frame treats “polskie filmy” as original language `pl` and displays that choice with the results. An explicit production-country restriction is unsupported. “Powyżej 7” excludes exactly 7.0. The deck contains up to ten matches from Screenward's shortlist, and hides titles already rated by the current profile.
 
-1. Install Node.js 22.12+ and build the local Screenward stdio server from the project root. If Screenward is already built elsewhere, set `SCREENWARD_ENTRYPOINT` to its absolute `dist/index.js` path and skip this step. [Screenward project](https://github.com/Laksh-star/screenward)
+1. Install Git, Bash (Git Bash on Windows), and Node.js 22.12+ with npm. From the project root, build and verify Screenward. The verification uses a placeholder TMDB key and lists tools offline.
 
    ```sh
-   git clone https://github.com/Laksh-star/screenward.git .cache/screenward-source
-   git -C .cache/screenward-source checkout ab6aaa0
-   npm --prefix .cache/screenward-source ci
+   bash scripts/install-screenward.sh
+   uv run --locked python -m scripts.check_screenward
    ```
 
-   On Windows, the backend uses the bundled Codex Node.js runtime if Node.js is missing from its PATH. This also works when starting uvicorn directly.
+   The installer fetches the exact commit, compiles TypeScript with the upstream build lockfile, and installs the separate locked stdio runtime in `.cache/screenward`. Git ignores this directory. The previous manual checkout in `.cache/screenward-source` still works when the managed installation is absent. To use another build, set `SCREENWARD_ENTRYPOINT` to its `dist/index.js`, either absolute or relative to the Frame repository root. On Windows the backend can use the bundled Codex Node executable when Node is missing from PATH. [Pinned Screenward source](https://github.com/Laksh-star/screenward/tree/ab6aaa05670b4edd8b4cfb9b6fc82470978d7323)
 
 2. Set `OPENROUTER_API_KEY` and the TMDB v3 `TMDB_API_KEY` in the backend environment or project `.env`. By default, `openrouter/free` selects an available free model that supports the search tool. To select a specific free model, set `OPENROUTER_MODEL` to its tool-capable `:free` model ID. Keep both keys server-side. [OpenRouter free models router](https://openrouter.ai/openrouter/free)
 
 3. Run `uv sync` and start the backend with `uv run uvicorn backend.main:app --env-file .env` when using a file. On Windows, `scripts/start.ps1 -Build` builds the frontend and loads the project `.env` automatically. The server starts Screenward on demand.
+
+## Deploy the FastAPI backend to Render
+
+The original setup relied on a manually compiled, Git-ignored checkout. A fresh Render checkout therefore lacked the JavaScript entrypoint and its Node dependencies. Frame now installs them during the build. At runtime, each interpreted search starts a Node subprocess over stdin/stdout, completes the MCP handshake, calls a search tool and reads movie resources. Only the FastAPI service needs a listening port.
+
+Use the repository's `render.yaml` Blueprint or enter these settings on the existing **Python 3 Web Service**. Leave **Root Directory** blank to use the repository root.
+
+- **Build Command** — `uv sync --locked --no-dev && bash scripts/install-screenward.sh && uv run --no-sync python -m scripts.check_screenward`
+- **Start Command** — `uv run --no-sync uvicorn backend.main:app --host 0.0.0.0 --port $PORT`
+- **Health Check Path** — `/api/health`
+- **Runtime versions** — `PYTHON_VERSION=3.11.14` and `NODE_VERSION=24.24.0`.
+- **Secrets** — set `OPENROUTER_API_KEY` to your OpenRouter key and `TMDB_API_KEY` to your TMDB **v3 API key**. FastAPI uses the first to interpret the query and passes the second to the Screenward child. Set these in Render's environment settings.
+- **Optional** — `OPENROUTER_MODEL` defaults to `openrouter/free`. Leave `SCREENWARD_ENTRYPOINT` unset for the managed build. Render supplies `PORT`. If your web frontend is on a different origin, set `CORS_ORIGINS` to that origin (comma-separated for multiple origins).
+
+This configuration deploys the API. A separately hosted Expo web build needs `EXPO_PUBLIC_API_URL` set to the Render API origin when building the frontend. For an existing service that also serves Expo, retain its frontend build steps in the Build Command. To persist watchlists across deployments, set `DATABASE_URL` to your PostgreSQL connection string using the `postgresql+psycopg://` scheme, or point SQLite at an attached persistent disk.
+
+Render's Debian runtime supplies Git, Node and npm, and makes uv available to Python services with a root `uv.lock`. The build fetches from GitHub, npm and the Python package index. The running service needs outbound HTTPS to OpenRouter and TMDB. [Render runtime tools](https://render.com/docs/native-runtimes#tools-and-utilities) · [Render uv support](https://render.com/docs/uv-version)
+
+A successful build logs `Screenward MCP initialized and all three search tools are available.` This verifies the actual subprocess and protocol with no external API calls. The health endpoint checks the API and catalogue. To verify credentials and outbound access after deployment, run a film search from Discover. Runtime logs report missing configuration, the selected executable and entrypoint, handshake success, or the failing stage and exception type. Search text, provider error bodies and credentials are excluded from these diagnostics.
 
 ## Android and iOS
 
