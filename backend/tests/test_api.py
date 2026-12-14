@@ -99,7 +99,7 @@ def test_authentication_and_personal_profiles(client):
     assert client.get("/api/state", headers=a).json()["votes"] == [{"movie": movie, "action": "watched"}]
 
 
-def test_other_watchlists_only_share_current_saves(client):
+def test_legacy_watchlist_endpoint_only_returns_current_saves(client):
     a, b = member_headers(), member_headers(MEMBER_B)
     path = "/api/watchlist/others"
     mine, theirs, both, passed, watched = MOVIES[:5]
@@ -133,7 +133,36 @@ def test_other_watchlists_deduplicate_and_respect_membership(client, monkeypatch
     assert client.get(path, headers=headers).json() == []
 
 
+def test_watchlist_activity_groups_current_choices_per_action(client, monkeypatch):
+    third = str(uuid4())
+    monkeypatch.setenv("SUPABASE_ALLOWED_USER_IDS", f"{MEMBER_A}, {MEMBER_B}, {third}")
+    a, b, c = member_headers(), member_headers(MEMBER_B), member_headers(third)
+    path = "/api/watchlist/activity"
+    first, second, mine, shared = MOVIES[:4]
+    for headers, movie, action in [
+        (a, mine, "pass"), (a, second, "watched"), (a, shared, "like"),
+        (b, first, "watched"), (b, second, "pass"), (b, shared, "like"),
+        (c, first, "watched"), (c, second, "pass"), (c, shared, "watched"),
+    ]:
+        client.post("/api/votes", headers=headers, json={"movie_id": movie["id"], "action": action}).raise_for_status()
+
+    assert client.get(path, headers=a).json() == {"like": [shared], "watched": [shared, first], "pass": [second]}
+    monkeypatch.setenv("SUPABASE_ALLOWED_USER_IDS", f"{MEMBER_A}, {MEMBER_B}")
+    expected = {"like": [shared], "watched": [first], "pass": [second]}
+    assert client.get(path, headers=a).json() == expected
+    client.post("/api/votes", headers=b, json={"movie_id": first["id"], "action": "like"}).raise_for_status()
+    assert client.get(path, headers=a).json() == {"like": [shared, first], "watched": [], "pass": [second]}
+    client.post("/api/undo", headers=b).raise_for_status()
+    assert client.get(path, headers=a).json() == expected
+    client.delete("/api/history/passes", headers=b).raise_for_status()
+    assert client.get(path, headers=a).json() == {**expected, "pass": []}
+    assert client.get(path, headers=b).json() == {"like": [shared], "watched": [second], "pass": [mine]}
+    monkeypatch.setenv("SUPABASE_ALLOWED_USER_IDS", MEMBER_A)
+    assert client.get(path, headers=a).json() == {"like": [], "watched": [], "pass": []}
+
+
 @pytest.mark.parametrize(("method", "path"), [
+    ("GET", "watchlist/activity"),
     ("GET", "state"), ("GET", "watchlist/others"), ("GET", "recommendations"), ("PUT", "preferences"), ("POST", "votes"),
     ("POST", "undo"), ("DELETE", "history/passes"), ("POST", "movies/search")])
 def test_protected_routes_require_membership(client, method, path):
@@ -176,6 +205,7 @@ def test_legacy_profile_stays_private(client, db_sessions, old_key):
     assert state["preferences"]["genres"] == []
     assert state["votes"] == [] and not state["can_undo"]
     assert client.get("/api/watchlist/others", headers=headers).json() == []
+    assert client.get("/api/watchlist/activity", headers=headers).json() == {"like": [], "watched": [], "pass": []}
     client.delete("/api/history/passes", headers=headers).raise_for_status()
     with db_sessions() as db:
         assert db.scalars(select(Vote.profile_id)).all() == [old.id, old.id]
@@ -291,6 +321,7 @@ def test_search_results_support_persistent_votes_and_undo(client, monkeypatch):
     assert client.get("/api/state", headers=b).json()["votes"] == []
     assert client.get("/api/watchlist/others", headers=b).json() == [movie]
     client.post("/api/votes", headers=b, json={"movie_id": movie["id"], "action": "watched"}).raise_for_status()
+    assert client.get("/api/watchlist/activity", headers=a).json() == {"like": [], "watched": [movie], "pass": []}
     assert client.get("/api/recommendations", headers=a).json()
     assert client.post("/api/undo", headers=a).json() == {"movie_id": movie["id"]}
     assert client.get("/api/watchlist/others", headers=b).json() == []

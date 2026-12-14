@@ -2,12 +2,13 @@ import { AuthClient } from '@supabase/auth-js';
 import { authStorage, callbackUrl, initialCallback, openAuthorization, preparePKCE } from './authPlatform';
 
 declare const process: { env: { EXPO_PUBLIC_SUPABASE_URL?: string; EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY?: string } };
-const projectUrl = process.env.EXPO_PUBLIC_SUPABASE_URL?.trim().replace(/\/+$/, '');
-const publicKey = process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY?.trim();
+const projectUrl = process.env.EXPO_PUBLIC_SUPABASE_URL?.trim().replace(/\/+$/, '') ?? '';
+const publicKey = process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY?.trim() ?? '';
+export const authConfigured = projectUrl.startsWith('https://') && publicKey.startsWith('sb_publishable_');
 let client: InstanceType<typeof AuthClient> | undefined;
 
 export function authClient() {
-  if (!projectUrl?.startsWith('https://') || !publicKey?.startsWith('sb_publishable_')) {
+  if (!authConfigured) {
     throw new Error('Google sign-in is not configured. Set the public Supabase URL and publishable key, then rebuild Frame.');
   }
   return client ??= new AuthClient({

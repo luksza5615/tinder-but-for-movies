@@ -164,19 +164,31 @@ def state(profile: Profile = Depends(get_profile), db: Session = Depends(get_db)
             "can_undo": db.scalar(select(Event.id).where(Event.profile_id == profile.id).limit(1)) is not None}
 
 
-@app.get("/api/watchlist/others")
-def other_watchlists(member: str = Depends(require_member), db: Session = Depends(get_db)):
-    # Only current members share saves. Never expose account identifiers or other actions.
+def other_member_films(member: str, db: Session, actions: tuple[str, ...]) -> dict[str, list[dict]]:
+    # Group current choices by action without returning member identities or vote counts.
+    result: dict[str, list[dict]] = {action: [] for action in actions}
     keys = [profile_key(other) for other in allowed_user_ids() if other != member]
     if not keys:
-        return []
-    ids = db.scalars(
-        select(Vote.movie_id).join(Profile)
-        .where(Profile.token_hash.in_(keys), Vote.action == "like")
-        .group_by(Vote.movie_id).order_by(func.max(Vote.id).desc())
+        return result
+    rows = db.execute(
+        select(Vote.action, Vote.movie_id).join(Profile)
+        .where(Profile.token_hash.in_(keys), Vote.action.in_(actions))
+        .group_by(Vote.action, Vote.movie_id).order_by(func.max(Vote.id).desc())
     ).all()
-    cards = movie_cards(db, ids)
-    return [cards[movie_id] for movie_id in ids]
+    cards = movie_cards(db, {movie_id for _, movie_id in rows})
+    for action, movie_id in rows:
+        result[action].append(cards[movie_id])
+    return result
+
+
+@app.get("/api/watchlist/others")
+def other_watchlists(member: str = Depends(require_member), db: Session = Depends(get_db)):
+    return other_member_films(member, db, ("like",))["like"]
+
+
+@app.get("/api/watchlist/activity")
+def other_activity(member: str = Depends(require_member), db: Session = Depends(get_db)):
+    return other_member_films(member, db, ("like", "watched", "pass"))
 
 
 @app.put("/api/preferences")

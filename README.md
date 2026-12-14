@@ -7,7 +7,7 @@ A movie-discovery app for a private group built with **TypeScript, React Native 
 ## First version
 
 - Drag a movie card left to pass or right to save it. Buttons work on every platform; web also supports arrow keys and Z to undo.
-- Watchlist combines your saves with films saved by other approved members. Your watched list, passes, preferences and undo history stay private.
+- Watchlist combines saved, watched and passed films across approved accounts. Preferences and undo history stay private.
 - Genre, runtime, and rating filters with empty-state recovery.
 - Natural-language movie search in Discover, with swipeable Screenward results and persistent watchlist actions.
 - Recommendations learn genre affinity from likes and passes. Watched does not imply liked.
@@ -35,9 +35,11 @@ For frontend development, run the API in one terminal and `pnpm web` in another.
 
 ## Watchlist
 
-**All saved** shows each film once. **Mine** and **Others** filter the list by who saved it. A blue **Saved by others** badge marks films only other members saved. A green **You + others** badge marks films on both lists. **Watched** shows only your viewing history. You can search by title in any view.
+**All saved** shows each saved film once. **Mine** includes everything you saved, including shared picks. **Others** shows only films saved by other members that you haven't saved. Search by title works in every view.
 
-All accounts in `SUPABASE_ALLOWED_USER_IDS` can see one another’s current saves, including earlier saves and films found through Screenward. Opening Watchlist or pressing refresh fetches the other members’ films from `GET /api/watchlist/others` without identifying the accounts. Adding, removing or marking a film as watched only changes your own list. Removing an account from the allowlist excludes its saves from future requests.
+**Watched** and **Passed** show each title once per view. The badge reflects the action for that view. For example, if you watched a film and another member passed on it, it appears as **You** in Watched and **Passed by others** in Passed. **You + others** means at least one other member made the same choice.
+
+All accounts in `SUPABASE_ALLOWED_USER_IDS` share their current choices, including previously watched and passed films and Screenward results. Opening Watchlist or pressing refresh calls `GET /api/watchlist/activity`, which groups other members’ films by action without returning account identifiers. In a small group, members may still infer who made a choice. Changes only affect your own account. Removing a member from the allowlist excludes their choices from future requests.
 
 ## Natural-language movie search
 
@@ -102,6 +104,7 @@ Existing SQLite and PostgreSQL databases need no schema migration. Each account 
 
 ```sh
 uv run pytest -q
+node --experimental-strip-types --test tests/watchlist.test.mjs
 pnpm typecheck
 pnpm build:web
 ```
