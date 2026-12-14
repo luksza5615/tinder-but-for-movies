@@ -1,9 +1,9 @@
 import type { Action, Movie, State, WatchlistActivity } from './api';
 
 const labels = {
-  like: { common: 'Matched with beloved', mine: 'Saved by me', beloved: 'Saved by beloved' },
-  watched: { common: 'Watched by both', mine: 'Watched by me', beloved: 'Watched by beloved' },
-  pass: { common: 'Passed by both', mine: 'Passed by me', beloved: 'Passed by beloved' },
+  like: { common: 'Matched with beloved', mine: 'Saved by you', beloved: 'Saved by beloved' },
+  watched: { common: 'Watched by both', mine: 'Watched by you', beloved: 'Watched by beloved' },
+  pass: { common: 'Passed by both', mine: 'Passed by you', beloved: 'Passed by beloved' },
 } as const;
 
 type Scope = keyof typeof labels[Action];

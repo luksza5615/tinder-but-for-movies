@@ -35,15 +35,15 @@ For frontend development, run the API in one terminal and `pnpm web` in another.
 
 ## Watchlist
 
-Choose **Saved**, **Watched** or **Passed**. Each category opens on **All**, which shows each film once in the order below. You can also select a single subgroup or search by title in any view.
+Choose **Saved**, **Watched** or **Passed**. Each category opens with no filter selected and shows each film once in the order below. Select **Both**, **Yours** or **Your beloved** to narrow the list. Select the active filter again to clear it. You can search by title in any view.
 
-| Category | Both | Mine | Your beloved |
+| Category | Both | Yours | Your beloved |
 | --- | --- | --- | --- |
-| Saved | Matched with beloved | Saved by me | Saved by beloved |
-| Watched | Watched by both | Watched by me | Watched by beloved |
-| Passed | Passed by both | Passed by me | Passed by beloved |
+| Saved | Matched with beloved | Saved by you | Saved by beloved |
+| Watched | Watched by both | Watched by you | Watched by beloved |
+| Passed | Passed by both | Passed by you | Passed by beloved |
 
-**Both** means you and at least one other approved member made the same choice. **Mine** and **Your beloved** show choices made only by you or only by other members, respectively. If you watched a film and another member passed on it, it appears as **Watched by me** in Watched and **Passed by beloved** in Passed.
+**Both** means you and at least one other approved member made the same choice. **Yours** and **Your beloved** show choices made only by you or only by other members, respectively. If you watched a film and another member passed on it, it appears as **Watched by you** in Watched and **Passed by beloved** in Passed.
 
 In Watchlist, open a film and choose **Save** to add it to your list. **Unsave** clears your save and lets the film appear in Discover again. **Pass** puts the film in **Passed** and removes it from your saves. You can undo these actions. Films still saved by another member remain in **Saved** under **Your beloved**.
 
