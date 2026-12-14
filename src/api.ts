@@ -61,8 +61,8 @@ export const apiForUser = (userId: string) => ({
   recommendations: () => request<Movie[]>(userId, '/api/recommendations'),
   searchMovies: (query: string) => request<MovieSearch>(userId, '/api/movies/search', 'POST', { query }, 60000),
   vote: (movie: Movie, action: Action) => request(userId, '/api/votes', 'POST', { movie_id: movie.id, action }),
+  removeFromWatchlist: (movieId: number) => request(userId, `/api/watchlist/${movieId}`, 'DELETE'),
   undo: () => request<{ movie_id: number }>(userId, '/api/undo', 'POST'),
   preferences: (preferences: Preferences) => request(userId, '/api/preferences', 'PUT', preferences),
-  resetPasses: () => request(userId, '/api/history/passes', 'DELETE'),
 });
 export const poster = (movie: Movie) => `https://image.tmdb.org/t/p/w780${movie.poster}`;

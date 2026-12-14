@@ -258,31 +258,33 @@ def vote(value: VoteInput, profile: Profile = Depends(lock_profile), db: Session
     return {"ok": True}
 
 
+@app.delete("/api/watchlist/{movie_id}")
+def remove_from_watchlist(movie_id: int, profile: Profile = Depends(lock_profile), db: Session = Depends(get_db)):
+    saved = db.scalar(select(Vote).where(
+        Vote.profile_id == profile.id, Vote.movie_id == movie_id, Vote.action == "like"))
+    if saved:
+        db.add(Event(profile_id=profile.id, movie_id=movie_id, previous_action=saved.action))
+        db.delete(saved)
+        db.commit()
+    return {"ok": True}
+
+
 @app.post("/api/undo")
 def undo(profile: Profile = Depends(lock_profile), db: Session = Depends(get_db)):
     event = db.scalar(select(Event).where(Event.profile_id == profile.id).order_by(Event.id.desc()).limit(1))
     if event is None:
         raise HTTPException(409, "Nothing to undo yet.")
     current = db.scalar(select(Vote).where(Vote.profile_id == profile.id, Vote.movie_id == event.movie_id))
-    if current:
-        if event.previous_action:
+    if event.previous_action:
+        if current:
             current.action = event.previous_action
         else:
-            db.delete(current)
+            db.add(Vote(profile_id=profile.id, movie_id=event.movie_id, action=event.previous_action))
+    elif current:
+        db.delete(current)
     db.delete(event)
     db.commit()
     return {"movie_id": event.movie_id}
-
-
-@app.delete("/api/history/passes")
-def reset_passes(profile: Profile = Depends(lock_profile), db: Session = Depends(get_db)):
-    for value in db.scalars(select(Vote).where(Vote.profile_id == profile.id, Vote.action == "pass")).all():
-        db.delete(value)
-    # Reset invalidates the undo chain. Likes and watched movies stay intact.
-    for event in db.scalars(select(Event).where(Event.profile_id == profile.id)).all():
-        db.delete(event)
-    db.commit()
-    return {"ok": True}
 
 
 # Exported Expo web app and API share one origin for a convenient local launch.

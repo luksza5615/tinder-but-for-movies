@@ -154,17 +154,17 @@ def test_watchlist_activity_groups_current_choices_per_action(client, monkeypatc
     assert client.get(path, headers=a).json() == {"like": [shared, first], "watched": [], "pass": [second]}
     client.post("/api/undo", headers=b).raise_for_status()
     assert client.get(path, headers=a).json() == expected
-    client.delete("/api/history/passes", headers=b).raise_for_status()
-    assert client.get(path, headers=a).json() == {**expected, "pass": []}
+    client.post("/api/votes", headers=b, json={"movie_id": second["id"], "action": "like"}).raise_for_status()
+    assert client.get(path, headers=a).json() == {"like": [shared, second], "watched": [first], "pass": []}
     assert client.get(path, headers=b).json() == {"like": [shared], "watched": [second], "pass": [mine]}
     monkeypatch.setenv("SUPABASE_ALLOWED_USER_IDS", MEMBER_A)
     assert client.get(path, headers=a).json() == {"like": [], "watched": [], "pass": []}
 
 
 @pytest.mark.parametrize(("method", "path"), [
-    ("GET", "watchlist/activity"),
+    ("GET", "watchlist/activity"), ("DELETE", "watchlist/1"),
     ("GET", "state"), ("GET", "watchlist/others"), ("GET", "recommendations"), ("PUT", "preferences"), ("POST", "votes"),
-    ("POST", "undo"), ("DELETE", "history/passes"), ("POST", "movies/search")])
+    ("POST", "undo"), ("POST", "movies/search")])
 def test_protected_routes_require_membership(client, method, path):
     assert client.request(method, f"/api/{path}").status_code == 401
     assert client.request(method, f"/api/{path}", headers=member_headers("other-user")).status_code == 403
@@ -206,7 +206,7 @@ def test_legacy_profile_stays_private(client, db_sessions, old_key):
     assert state["votes"] == [] and not state["can_undo"]
     assert client.get("/api/watchlist/others", headers=headers).json() == []
     assert client.get("/api/watchlist/activity", headers=headers).json() == {"like": [], "watched": [], "pass": []}
-    client.delete("/api/history/passes", headers=headers).raise_for_status()
+    assert client.post("/api/undo", headers=headers).status_code == 409
     with db_sessions() as db:
         assert db.scalars(select(Vote.profile_id)).all() == [old.id, old.id]
         assert db.scalar(select(Event.profile_id)) == old.id
@@ -225,17 +225,52 @@ def test_concurrent_votes_create_one_undo_per_member(client):
         assert client.post("/api/undo", headers=headers).status_code == 409
 
 
-def test_vote_persistence_exclusion_and_undo(client):
+def test_remove_from_watchlist_clears_only_my_save_and_can_be_undone(client):
+    a, b = member_headers(), member_headers(MEMBER_B)
+    movie = MOVIES[0]
+    path = f"/api/watchlist/{movie['id']}"
+    for headers in (a, b):
+        client.post("/api/votes", headers=headers, json={"movie_id": movie["id"], "action": "like"}).raise_for_status()
+
+    client.delete(path, headers=a).raise_for_status()
+    client.delete(path, headers=a).raise_for_status()  # A retry must not add another undo event.
+    assert client.get("/api/state", headers=a).json()["votes"] == []
+    assert client.get("/api/watchlist/activity", headers=b).json() == {"like": [], "watched": [], "pass": []}
+    assert client.get("/api/watchlist/activity", headers=a).json()["like"] == [movie]
+    assert any(m["id"] == movie["id"] for m in client.get("/api/recommendations", headers=a).json())
+
+    client.post("/api/undo", headers=a).raise_for_status()
+    assert client.get("/api/state", headers=a).json()["votes"] == [{"movie": movie, "action": "like"}]
+    client.post("/api/undo", headers=a).raise_for_status()
+    assert client.get("/api/state", headers=a).json()["votes"] == []
+    assert client.post("/api/undo", headers=a).status_code == 409
+
+
+@pytest.mark.parametrize("action", ["pass", "watched"])
+def test_stale_watchlist_removal_preserves_new_choice(client, action):
+    headers = member_headers()
+    movie = MOVIES[0]
+    for choice in ("like", action):
+        client.post("/api/votes", headers=headers, json={"movie_id": movie["id"], "action": choice}).raise_for_status()
+    client.delete(f"/api/watchlist/{movie['id']}", headers=headers).raise_for_status()
+    assert client.get("/api/state", headers=headers).json()["votes"] == [{"movie": movie, "action": action}]
+    client.post("/api/undo", headers=headers).raise_for_status()
+    assert client.get("/api/state", headers=headers).json()["votes"] == [{"movie": movie, "action": "like"}]
+
+
+@pytest.mark.parametrize("action", ["like", "pass"])
+def test_vote_persistence_exclusion_and_undo(client, action):
     headers = member_headers()
     movie_id = MOVIES[0]["id"]
-    assert client.post("/api/votes", headers=headers, json={"movie_id": movie_id, "action": "like"}).status_code == 200
+    assert client.post("/api/votes", headers=headers, json={"movie_id": movie_id, "action": action}).status_code == 200
     assert all(m["id"] != movie_id for m in client.get("/api/recommendations", headers=headers).json())
-    assert client.get("/api/state", headers=headers).json()["votes"][0]["action"] == "like"
+    assert client.get("/api/state", headers=headers).json()["votes"][0]["action"] == action
     client.post("/api/votes", headers=headers, json={"movie_id": movie_id, "action": "watched"})
     client.post("/api/undo", headers=headers)
-    assert client.get("/api/state", headers=headers).json()["votes"][0]["action"] == "like"
+    assert client.get("/api/state", headers=headers).json()["votes"][0]["action"] == action
     client.post("/api/undo", headers=headers)
     assert client.get("/api/state", headers=headers).json()["votes"] == []
+    assert any(m["id"] == movie_id for m in client.get("/api/recommendations", headers=headers).json())
     assert client.post("/api/undo", headers=headers).status_code == 409
 
 
@@ -269,21 +304,6 @@ def test_personalized_ranking(client):
     top = client.get("/api/recommendations", headers=headers).json()[0]
     assert set(top["genres"]) & {"Romance", "Comedy"}
     assert top["reason"].startswith("More")
-
-
-def test_reset_passes_preserves_watchlist_and_watched(client):
-    headers = member_headers()
-    other = member_headers(MEMBER_B)
-    client.post("/api/votes", headers=other, json={"movie_id": MOVIES[1]["id"], "action": "pass"}).raise_for_status()
-    for movie, action in zip(MOVIES, ["like", "pass", "watched"]):
-        client.post("/api/votes", headers=headers, json={"movie_id": movie["id"], "action": action})
-    assert client.delete("/api/history/passes", headers=headers).status_code == 200
-    state = client.get("/api/state", headers=headers).json()
-    assert {v["action"] for v in state["votes"]} == {"like", "watched"}
-    assert not state["can_undo"]
-    state_b = client.get("/api/state", headers=other).json()
-    assert state_b["votes"] == [{"movie": MOVIES[1], "action": "pass"}]
-    assert state_b["can_undo"]
 
 
 def test_invalid_votes(client):

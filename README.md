@@ -35,9 +35,17 @@ For frontend development, run the API in one terminal and `pnpm web` in another.
 
 ## Watchlist
 
-**All saved** shows each saved film once. **Mine** includes everything you saved, including shared picks. **Others** shows only films saved by other members that you haven't saved. Search by title works in every view.
+Choose **Saved**, **Watched** or **Passed**. Each category opens on **All**, which shows each film once in the order below. You can also select a single subgroup or search by title in any view.
 
-**Watched** and **Passed** show each title once per view. The badge reflects the action for that view. For example, if you watched a film and another member passed on it, it appears as **You** in Watched and **Passed by others** in Passed. **You + others** means at least one other member made the same choice.
+| Category | Both | Mine | Your beloved |
+| --- | --- | --- | --- |
+| Saved | Matched with beloved | Saved by me | Saved by beloved |
+| Watched | Watched by both | Watched by me | Watched by beloved |
+| Passed | Passed by both | Passed by me | Passed by beloved |
+
+**Both** means you and at least one other approved member made the same choice. **Mine** and **Your beloved** show choices made only by you or only by other members, respectively. If you watched a film and another member passed on it, it appears as **Watched by me** in Watched and **Passed by beloved** in Passed.
+
+In Watchlist, open a film and choose **Save** to add it to your list. **Unsave** clears your save and lets the film appear in Discover again. **Pass** puts the film in **Passed** and removes it from your saves. You can undo these actions. Films still saved by another member remain in **Saved** under **Your beloved**.
 
 All accounts in `SUPABASE_ALLOWED_USER_IDS` share their current choices, including previously watched and passed films and Screenward results. Opening Watchlist or pressing refresh calls `GET /api/watchlist/activity`, which groups other members’ films by action without returning account identifiers. In a small group, members may still infer who made a choice. Changes only affect your own account. Removing a member from the allowlist excludes their choices from future requests.
 
@@ -96,7 +104,7 @@ The backend defaults to `frame.db` (SQLite), which survives server restarts and 
 
 `CORS_ORIGINS` is a comma-separated allowlist; defaults allow the local Expo web app. `EXPO_PUBLIC_API_URL` is compiled into the frontend, so rebuild after changing it. With this variable unset, an exported web app uses its own origin.
 
-FastAPI uses the verified Supabase user ID (`sub`) to find the same profile across sessions and devices. **Pass**, **Watch it** and **Seen it** save one current choice per account and movie, including search results. **Undo** affects only that account. **Your taste → Revisit passed films** clears that account's passes and undo history.
+FastAPI uses the verified Supabase user ID (`sub`) to find the same profile across sessions and devices. **Pass**, **Watch it** and **Seen it** save one current choice per account and movie, including search results. **Undo** affects only that account.
 
 Existing SQLite and PostgreSQL databases need no schema migration. Each account starts with a fresh profile. Votes on the former shared profile (`default`) and anonymous device profiles have no verified owner, so they remain in the database separately.
 
@@ -109,7 +117,7 @@ pnpm typecheck
 pnpm build:web
 ```
 
-Backend tests cover signed tokens, membership, isolation between accounts and legacy profiles, persistence, concurrent votes, undo, filtering, ranking and pass reset. They use temporary SQLite files by default. To run the same API tests on PostgreSQL, set `TEST_POSTGRES_URL` to a test database where the role can create schemas. Each test creates and removes its own schema.
+Backend tests cover signed tokens, membership, isolation between accounts and legacy profiles, persistence, concurrent votes, undo, filtering and ranking. They use temporary SQLite files by default. To run the same API tests on PostgreSQL, set `TEST_POSTGRES_URL` to a test database where the role can create schemas. Each test creates and removes its own schema.
 
 ## Project layout
 
