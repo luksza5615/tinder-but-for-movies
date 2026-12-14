@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator, Animated, AppState, Image, Linking, Modal, PanResponder, Platform, Pressable,
   ScrollView, StatusBar, StyleSheet, Text, TextInput, useWindowDimensions, View,
@@ -7,7 +7,7 @@ import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
 import createIconSet from '@expo/vector-icons/createIconSet';
 import FeatherGlyphs from '@expo/vector-icons/build/vendor/react-native-vector-icons/glyphmaps/Feather.json';
-import { AccessError, Action, api, Movie, MovieSearch, poster, Preferences, State } from './src/api';
+import { AccessError, Action, apiForUser, Movie, MovieSearch, poster, Preferences, State } from './src/api';
 import type { Session } from '@supabase/auth-js';
 import { authClient, restoreSignIn, signInWithGoogle, signOut } from './src/auth';
 
@@ -17,6 +17,7 @@ declare function require(path: string): number;
 const Feather = createIconSet(FeatherGlyphs, 'FrameFeather', require('./assets/Feather.ttf'));
 type IconName = React.ComponentProps<typeof Feather>['name'];
 type Tab = 'discover' | 'watchlist' | 'taste';
+type ListFilter = 'all' | 'mine' | 'others' | 'watched';
 type SearchDeck = { query: string; result?: MovieSearch; error?: string };
 
 function movieMeta(movie: Movie, withRuntime = false) {
@@ -73,20 +74,47 @@ function AuthGate() {
     try { await signInWithGoogle(); } catch (e) { setError((e as Error).message); }
     finally { setBusy(false); }
   };
-  if (!loading && session) return <Frame key={session.user.id} email={session.user.email} />;
+  if (!loading && session) return <Frame key={session.user.id} userId={session.user.id} email={session.user.email} />;
   return <SafeAreaView style={s.root}><View style={[s.center, { padding: 24 }]}>
     <View style={s.brandMark}><Icon name="aperture" color={C.bg} size={25} /></View>
     <Text style={s.brandText}>frame<Text style={{ color: C.accent }}>.</Text></Text>
     {loading ? <ActivityIndicator accessibilityLabel="Checking sign-in" color={C.accent} /> : <>
       <Text style={s.sectionTitle}>Sign in to Frame</Text>
-      <Text style={[s.muted, { textAlign: 'center', maxWidth: 380 }]}>Everyone with access shares the same watchlist, preferences and undo history.</Text>
+      <Text style={[s.muted, { textAlign: 'center', maxWidth: 380 }]}>Other Frame members can see the films you save. Your watched history and passes stay private.</Text>
       {!!error && <Text accessibilityRole="alert" style={[s.smallMuted, { color: C.pink, textAlign: 'center' }]}>{error}</Text>}
       <Button primary label="Continue with Google" onPress={() => void login()} disabled={busy} />
     </>}
   </View></SafeAreaView>;
 }
 
-function Frame({ email }: { email?: string }) {
+function useOtherWatchlists(enabled: boolean, load: () => Promise<Movie[]>, onAccessError: (e: AccessError) => void) {
+  const [movies, setMovies] = useState<Movie[] | null>(null);
+  const [status, setStatus] = useState<'loading' | 'ready' | 'failed'>('loading');
+  const [revision, setRevision] = useState(0);
+  useEffect(() => {
+    setStatus('loading');
+    if (!enabled) {
+      setMovies(null);
+      return;
+    }
+    let active = true;
+    void load().then(result => {
+      if (!active) return;
+      setMovies(result);
+      setStatus('ready');
+    }).catch(e => {
+      if (!active) return;
+      setMovies(null);
+      if (e instanceof AccessError) onAccessError(e);
+      else setStatus('failed');
+    });
+    return () => { active = false; };
+  }, [enabled, load, onAccessError, revision]);
+  return { movies: movies ?? [], loading: status === 'loading', failed: status === 'failed', reload: () => setRevision(value => value + 1) };
+}
+
+function Frame({ userId, email }: { userId: string; email?: string }) {
+  const api = useMemo(() => apiForUser(userId), [userId]);
   const { width, height } = useWindowDimensions();
   const desktop = width >= 1050;
   const [tab, setTab] = useState<Tab>('discover');
@@ -102,7 +130,7 @@ function Frame({ email }: { email?: string }) {
   const [toast, setToast] = useState('');
   const [details, setDetails] = useState<Movie | null>(null);
   const [filters, setFilters] = useState(false);
-  const [listFilter, setListFilter] = useState<'like' | 'watched'>('like');
+  const [listFilter, setListFilter] = useState<ListFilter>('all');
   const [search, setSearch] = useState('');
   const position = useRef(new Animated.ValueXY()).current;
   const voted = new Set(state?.votes.map(v => v.movie.id));
@@ -119,11 +147,14 @@ function Frame({ email }: { email?: string }) {
       setDetails(null); setFilters(false); setSearchDeck(null);
     }
   }, []);
+  const others = useOtherWatchlists(tab === 'watchlist' && !!state, api.otherWatchlists, showError);
+  const detailAction = state?.votes.find(v => v.movie.id === details?.id)?.action;
+  const savedByOthers = tab === 'watchlist' && details && others.movies.some(m => m.id === details.id);
   const refresh = useCallback(async (bringBack?: number) => {
     const [nextState, nextMovies] = await Promise.all([api.state(), api.recommendations()]);
     if (bringBack) nextMovies.sort((a, b) => a.id === bringBack ? -1 : b.id === bringBack ? 1 : 0);
     setState(nextState); setRecommendations(nextMovies);
-  }, []);
+  }, [api]);
   const boot = useCallback(async () => {
     setLoading(true); setError(''); setAccessStatus(undefined);
     try { await refresh(); } catch (e) { showError(e); }
@@ -160,7 +191,8 @@ function Frame({ email }: { email?: string }) {
       if (!details && tab === 'discover') await new Promise<void>(resolve => Animated.timing(position, { toValue: { x: action === 'pass' ? -500 : action === 'like' ? 500 : 0, y: action === 'watched' ? -80 : 25 }, duration: 180, useNativeDriver: true }).start(() => resolve()));
       await refresh();
       setDetails(null);
-      setToast(action === 'like' ? `${target.title} added to your watchlist` : action === 'watched' ? `${target.title} marked as watched` : 'Passed. The next great film is waiting.');
+      setToast(action === 'like' ? `${target.title} added to your watchlist` : action === 'watched' ? `${target.title} marked as watched`
+        : tab === 'watchlist' ? `${target.title} removed from your watchlist` : 'Passed. The next great film is waiting.');
     });
   };
   const undo = () => void perform(async () => { const result = await api.undo(); await refresh(result.movie_id); setToast('Last choice undone'); });
@@ -187,7 +219,9 @@ function Frame({ email }: { email?: string }) {
   const nav = (compact = false) => <View style={compact ? s.mobileNav : s.nav}>
     {([{ id: 'discover', label: 'Discover', icon: 'compass' }, { id: 'watchlist', label: 'Watchlist', icon: 'bookmark' }, { id: 'taste', label: 'Your taste', icon: 'sliders' }] as const).map(item => <Pressable key={item.id} accessibilityRole="tab" accessibilityState={{ selected: tab === item.id }} onPress={() => setTab(item.id)} style={[compact ? s.mobileNavItem : s.navItem, tab === item.id && (compact ? {} : s.navSelected)]}>
       <Icon name={item.icon} size={compact ? 22 : 19} color={tab === item.id ? C.accent : C.muted} /><Text style={[compact ? s.mobileNavLabel : s.navLabel, tab === item.id && { color: C.accent }]}>{item.label}</Text>
-      {!compact && item.id === 'watchlist' && <View style={s.count}><Text style={s.countText}>{likes.length}</Text></View>}
+      {!compact && item.id === 'watchlist' && <View style={s.count} accessibilityLabel={`${likes.length} saved by you`}>
+        <Icon name="user" size={11} /><Text style={s.countText}>{likes.length}</Text>
+      </View>}
     </Pressable>)}
   </View>;
 
@@ -195,14 +229,14 @@ function Frame({ email }: { email?: string }) {
     {desktop && <View style={s.sidebar}>
       <View style={s.brand}><View style={s.brandMark}><Icon name="aperture" color={C.bg} size={25} /></View><Text style={s.brandText}>frame<Text style={{ color: C.accent }}>.</Text></Text></View>
       <Text style={s.navCaption}>YOUR LITTLE CINEMA</Text>{nav()}
-      <View style={s.comingNext}><View style={s.row}><Icon name="users" size={19} color={C.accent} /><Text style={s.comingLabel}>Better together</Text></View><Text style={s.comingText}>Find the film you both want to watch.</Text><View style={s.soon}><Text style={s.soonText}>SHARED MATCHING · COMING NEXT</Text></View></View>
-      <View style={{ flex: 1 }} /><View style={s.profile}><View style={s.avatar}><Icon name="user" color={C.accent} size={19} /></View><View style={{ flex: 1 }}><Text numberOfLines={1} style={s.profileName}>{email ?? 'Google account'}</Text><Text style={s.smallMuted}>Shared movie profile</Text></View></View>
+      <View style={s.comingNext}><View style={s.row}><Icon name="users" size={19} color={C.accent} /><Text style={s.comingLabel}>Better together</Text></View><Text style={s.comingText}>Look for films you and other members saved in Watchlist.</Text><SavedByBadge mine /></View>
+      <View style={{ flex: 1 }} /><View style={s.profile}><View style={s.avatar}><Icon name="user" color={C.accent} size={19} /></View><View style={{ flex: 1 }}><Text numberOfLines={1} style={s.profileName}>{email ?? 'Google account'}</Text><Text style={s.smallMuted}>Personal movie profile</Text></View></View>
     </View>}
     <View style={s.main}>
       <View style={[s.topbar, !desktop && { paddingHorizontal: 20 }]}>{desktop ? <View style={s.row}><Text style={s.topbarTitle}>{tab === 'discover' ? 'Discover' : tab === 'watchlist' ? 'Watchlist' : 'Your taste'}</Text><Text style={s.topbarSlash}>/</Text><Text style={s.smallMuted}>A little less searching. A lot more watching.</Text></View> : <View style={s.row}><Icon name="aperture" color={C.accent} size={27} /><Text style={[s.brandText, { fontSize: 26 }]}>frame.</Text></View>}<Button small label="Sign out" icon="log-out" disabled={busy} onPress={() => void perform(signOut)} /></View>
       {loading ? <View style={s.center}><ActivityIndicator color={C.accent} size="large" /><Text style={s.muted}>Setting the scene…</Text></View> : !state ? <View style={s.center}><Icon name={accessStatus ? "lock" : "wifi-off"} size={36} /><Text style={s.sectionTitle}>{accessStatus === 403 ? "Access pending" : accessStatus === 401 ? "Sign in again" : "Couldn't load your cinema"}</Text><Text style={[s.muted, { maxWidth: 400, textAlign: 'center' }]}>{error}</Text><Button label="Try again" primary onPress={() => void boot()} /></View> : <>
         {!!error && <View accessibilityRole="alert" style={s.errorBanner}><Icon name="alert-circle" color={C.pink} /><Text style={[s.smallMuted, { flex: 1, color: C.pink }]}>{error}</Text><Pressable accessibilityLabel="Dismiss error" onPress={() => setError('')}><Icon name="x" /></Pressable></View>}
-        <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={[s.content, !desktop && { padding: 20 }]}>
+        <ScrollView key={tab} keyboardShouldPersistTaps="handled" contentContainerStyle={[s.content, !desktop && { padding: 20 }]}>
           {tab === 'discover' && <>
             <View style={s.pageHeading}><View style={{ flex: 1, minWidth: 220 }}><View style={s.row}><View style={s.tinyLine} /><Text style={s.eyebrow}>THE EVENING EDIT</Text></View><Text style={[s.heading, !desktop && { fontSize: 30 }]}>Find your next favourite movie<Text style={{ color: C.accent }}>.</Text></Text><Text style={s.muted}>Good films. Gut feelings. One swipe away.</Text></View>{!searchDeck && <View style={desktop ? {} : { marginTop: 12 }}><Button label="Filters" icon="sliders" small onPress={() => setFilters(true)} /></View>}</View>
             <View style={s.filmSearch}>
@@ -255,17 +289,16 @@ function Frame({ email }: { email?: string }) {
               </View>
             </View>
           </>}
-          {tab === 'watchlist' && <>
-            <View style={s.pageHeading}><View style={{ flex: 1, minWidth: 220 }}><Text style={s.eyebrow}>SAVED FOR A GOOD NIGHT</Text><Text style={s.heading}>Your watchlist<Text style={{ color: C.accent }}>.</Text></Text><Text style={s.muted}>The ones that caught your eye. All in one place.</Text></View></View>
-            <View style={s.listTools}><View style={s.row}><Chip text={`To watch · ${likes.length}`} selected={listFilter === 'like'} onPress={() => setListFilter('like')} /><Chip text={`Watched · ${watched.length}`} selected={listFilter === 'watched'} onPress={() => setListFilter('watched')} /></View><View style={s.searchBox}><Icon name="search" size={17} /><TextInput accessibilityLabel="Search your watchlist" placeholder="Find a film…" placeholderTextColor={C.muted} value={search} onChangeText={setSearch} style={s.searchInput} /></View></View>
-            <View style={s.movieGrid}>{state.votes.filter(v => v.action === listFilter && v.movie.title.toLowerCase().includes(search.toLowerCase())).map(v => <Pressable key={v.movie.id} accessibilityRole="button" accessibilityLabel={`Details about ${v.movie.title}`} onPress={() => setDetails(v.movie)} style={[s.savedMovie, { width: desktop ? '22.5%' : width > 650 ? '30%' : '47%' }]}><Artwork movie={v.movie} style={s.savedPoster} /><View style={s.savedRating}><Icon name="star" size={11} color={C.accent} /><Text style={s.savedRatingText}>{ratingText(v.movie)}</Text></View><Text numberOfLines={2} style={s.savedTitle}>{v.movie.title}</Text><Text style={s.smallMuted}>{movieMeta(v.movie)}</Text></Pressable>)}</View>
-            {!state.votes.some(v => v.action === listFilter && v.movie.title.toLowerCase().includes(search.toLowerCase())) && <View style={s.listEmpty}><Icon name={search ? 'search' : 'bookmark'} size={38} color={C.accent} /><Text style={s.sectionTitle}>{search ? 'No films found' : listFilter === 'like' ? 'Your next movie night starts here.' : 'A story for every evening.'}</Text><Text style={s.muted}>{search ? 'Try another title.' : listFilter === 'like' ? 'Like a film in Discover to save it for later.' : 'Mark films as seen to keep track of what you’ve watched.'}</Text>{!search && <Button label="Discover films" primary onPress={() => setTab('discover')} />}</View>}
-          </>}
+          {tab === 'watchlist' && <Watchlist
+            mine={likes.map(v => v.movie)} watched={watched.map(v => v.movie)} others={others}
+            filter={listFilter} onFilter={setListFilter} search={search} onSearch={setSearch}
+            onDetails={setDetails} onDiscover={() => setTab('discover')}
+          />}
           {tab === 'taste' && <>
             <View style={s.pageHeading}><View style={{ flex: 1, minWidth: 220 }}><Text style={s.eyebrow}>UNIQUELY YOURS</Text><Text style={s.heading}>Your kind of cinema<Text style={{ color: C.accent }}>.</Text></Text><Text style={s.muted}>A few little preferences. Better movie nights.</Text></View></View>
             <View style={s.statsRow}>{[{ label: 'On your watchlist', value: likes.length, icon: 'heart' }, { label: 'Already watched', value: watched.length, icon: 'check-circle' }, { label: 'Films discovered', value: state.votes.length, icon: 'compass' }].map(stat => <View key={stat.label} style={s.stat}><Icon name={stat.icon as IconName} color={C.accent} /><Text style={s.statValue}>{stat.value}</Text><Text style={s.smallMuted}>{stat.label}</Text></View>)}</View>
             <View style={s.preferencesPanel}><PreferenceForm preferences={state.preferences} genres={state.genres} busy={busy} onSave={savePreferences} /></View>
-            <View style={s.deviceNote}><Icon name="smartphone" size={22} /><View style={{ flex: 1 }}><Text style={s.panelTitle}>Shared movie profile</Text><Text style={s.panelDescription}>Everyone with access can change this watchlist, adjust preferences and undo the last choice.</Text></View></View>
+            <View style={s.deviceNote}><Icon name="user" size={22} /><View style={{ flex: 1 }}><Text style={s.panelTitle}>Your movie profile</Text><Text style={s.panelDescription}>Your watchlist, passes and preferences are saved to your account. Sign in with the same account on any device to pick up where you left off.</Text></View></View>
             <Button label="Revisit passed films" icon="rotate-ccw" disabled={busy || !state.votes.some(v => v.action === 'pass')} onPress={() => void perform(async () => { await api.resetPasses(); await refresh(); setToast('Passed films are back in Discover.'); })} />
           </>}
           <View style={s.footer}><View style={s.row}><Icon name="aperture" size={14} color={C.muted} /><Text style={s.footerText}>A little movie magic, every day.</Text></View><Pressable accessibilityRole="link" onPress={() => void Linking.openURL('https://www.themoviedb.org')}><Text style={s.footerText}>Movie data and artwork by TMDB ↗</Text></Pressable></View>
@@ -277,8 +310,116 @@ function Frame({ email }: { email?: string }) {
   </View>
   {!!toast && <View pointerEvents="none" accessibilityLiveRegion="polite" style={[s.toast, !desktop && { bottom: 90 }]}><Icon name="check-circle" size={18} color={C.accent} /><Text style={s.toastText}>{toast}</Text></View>}
   <Modal visible={filters} transparent animationType="fade" onRequestClose={() => setFilters(false)}><View style={s.modalBackdrop}><View style={s.modalPanel}><View style={s.modalHeader}><Text style={s.sectionTitle}>Set the scene</Text><Pressable accessibilityRole="button" accessibilityLabel="Close filters" onPress={() => setFilters(false)} style={s.closeButton}><Icon name="x" color={C.text} /></Pressable></View><ScrollView>{state && <PreferenceForm preferences={state.preferences} genres={state.genres} busy={busy} onSave={savePreferences} />}</ScrollView></View></View></Modal>
-  <Modal visible={!!details} transparent animationType="fade" onRequestClose={() => setDetails(null)}><View style={s.modalBackdrop}>{details && <View style={[s.modalPanel, { padding: 0 }]}><ScrollView><View style={s.detailHero}><Artwork key={details.id} movie={details} style={StyleSheet.absoluteFill} /><LinearGradient colors={['transparent', C.panel]} style={StyleSheet.absoluteFill} /><Pressable accessibilityRole="button" accessibilityLabel="Close movie details" onPress={() => setDetails(null)} style={[s.closeButton, s.detailClose]}><Icon name="x" color={C.text} /></Pressable><View style={s.detailHeroText}><Text style={s.detailTitle}>{details.title}</Text><Text style={s.movieMeta}>{[details.year, details.runtime && `${details.runtime} min`, `★ ${ratingText(details)}`].filter(Boolean).join('  ·  ')}</Text></View></View><View style={s.detailBody}><View style={s.chips}>{details.genres.map(g => <Chip key={g} text={g} />)}</View>{!!details.tagline && <Text style={s.tagline}>{details.tagline}</Text>}<Text style={s.overview}>{details.overview}</Text>{!!details.director && <><Text style={s.detailLabel}>DIRECTOR</Text><Text style={s.detailValue}>{details.director}</Text></>}{!!details.cast && <><Text style={s.detailLabel}>STARRING</Text><Text style={s.detailValue}>{details.cast}</Text></>}<View style={[s.row, { marginTop: 26, flexWrap: 'wrap' }]}><Button label={state?.votes.some(v => v.movie.id === details.id && v.action === 'like') ? 'Saved to watchlist' : 'Add to watchlist'} icon="heart" primary disabled={busy || state?.votes.some(v => v.movie.id === details.id && v.action === 'like')} onPress={() => vote('like', details)} /><Button label={state?.votes.some(v => v.movie.id === details.id && v.action === 'watched') ? 'Already watched' : 'Seen it'} icon="check" disabled={busy || state?.votes.some(v => v.movie.id === details.id && v.action === 'watched')} onPress={() => vote('watched', details)} /></View>{state?.votes.some(v => v.movie.id === details.id && v.action === 'like') && <Pressable accessibilityRole="button" disabled={busy} onPress={() => vote('pass', details)} style={{ marginTop: 20 }}><Text style={s.smallMuted}>Remove from watchlist</Text></Pressable>}{!!error && <Text accessibilityRole="alert" style={{ color: C.pink, marginTop: 15 }}>{error}</Text>}</View></ScrollView></View>}</View></Modal>
+  <Modal visible={!!details} transparent animationType="fade" onRequestClose={() => setDetails(null)}><View style={s.modalBackdrop}>{details && <View style={[s.modalPanel, { padding: 0 }]}><ScrollView><View style={s.detailHero}><Artwork key={details.id} movie={details} style={StyleSheet.absoluteFill} /><LinearGradient colors={['transparent', C.panel]} style={StyleSheet.absoluteFill} /><Pressable accessibilityRole="button" accessibilityLabel="Close movie details" onPress={() => setDetails(null)} style={[s.closeButton, s.detailClose]}><Icon name="x" color={C.text} /></Pressable><View style={s.detailHeroText}><Text style={s.detailTitle}>{details.title}</Text><Text style={s.movieMeta}>{[details.year, details.runtime && `${details.runtime} min`, `★ ${ratingText(details)}`].filter(Boolean).join('  ·  ')}</Text></View></View>
+    <View style={s.detailBody}>
+      {savedByOthers && <View style={{ marginBottom: 15 }}><SavedByBadge mine={detailAction === 'like'} /></View>}
+      <View style={s.chips}>{details.genres.map(g => <Chip key={g} text={g} />)}</View>{!!details.tagline && <Text style={s.tagline}>{details.tagline}</Text>}<Text style={s.overview}>{details.overview}</Text>{!!details.director && <><Text style={s.detailLabel}>DIRECTOR</Text><Text style={s.detailValue}>{details.director}</Text></>}{!!details.cast && <><Text style={s.detailLabel}>STARRING</Text><Text style={s.detailValue}>{details.cast}</Text></>}
+      <View style={[s.row, { marginTop: 26, flexWrap: 'wrap' }]}>
+        <Button label={detailAction === 'like' ? 'Saved to watchlist' : 'Add to watchlist'} icon="heart" primary disabled={busy || detailAction === 'like'} onPress={() => vote('like', details)} />
+        <Button label={detailAction === 'watched' ? 'Already watched' : 'Seen it'} icon="check" disabled={busy || detailAction === 'watched'} onPress={() => vote('watched', details)} />
+      </View>
+      {detailAction === 'like' && <Pressable accessibilityRole="button" disabled={busy} onPress={() => vote('pass', details)} style={{ marginTop: 20 }}>
+        <Text style={s.smallMuted}>Remove from my watchlist</Text>
+      </Pressable>}
+      {!!error && <Text accessibilityRole="alert" style={{ color: C.pink, marginTop: 15 }}>{error}</Text>}
+    </View>
+  </ScrollView></View>}</View></Modal>
   </SafeAreaView>;
+}
+
+function savedByLabel(mine: boolean) {
+  return mine ? 'You + others' : 'Saved by others';
+}
+
+function SavedByBadge({ mine }: { mine: boolean }) {
+  return <View style={[s.savedBadge, { backgroundColor: mine ? C.accent : '#bdcaff' }]}>
+    <Icon name={mine ? 'heart' : 'users'} size={13} color={C.bg} />
+    <Text style={s.savedBadgeText}>{savedByLabel(mine)}</Text>
+  </View>;
+}
+
+function Watchlist({ mine, watched, others, filter, onFilter, search, onSearch, onDetails, onDiscover }: {
+  mine: Movie[]; watched: Movie[]; others: ReturnType<typeof useOtherWatchlists>;
+  filter: ListFilter; onFilter: (filter: ListFilter) => void; search: string; onSearch: (value: string) => void;
+  onDetails: (movie: Movie) => void; onDiscover: () => void;
+}) {
+  const { width } = useWindowDimensions();
+  const compact = width < 720;
+  const mineIds = new Set(mine.map(m => m.id));
+  const otherIds = new Set(others.movies.map(m => m.id));
+  const all = [...mine, ...others.movies.filter(m => !mineIds.has(m.id))];
+  const lists = { all, mine, others: others.movies, watched };
+  const query = search.trim().toLowerCase();
+  const films = lists[filter].filter(m => m.title.toLowerCase().includes(query));
+  const includesOthers = filter === 'all' || filter === 'others';
+  const filters = [
+    { id: 'all', label: 'All saved' }, { id: 'mine', label: 'Mine' },
+    { id: 'others', label: 'Others' }, { id: 'watched', label: 'Watched' },
+  ] as const;
+
+  return <>
+    <View style={s.pageHeading}>
+      <View style={{ flex: 1 }}>
+        <Text style={s.eyebrow}>SAVED FOR A GOOD NIGHT</Text>
+        <Text style={[s.heading, compact && { fontSize: 30 }]}>Watchlist<Text style={{ color: C.accent }}>.</Text></Text>
+        <Text style={s.muted}>See what you and other members want to watch. Your watched history is private.</Text>
+      </View>
+    </View>
+    <View style={s.listTools}>
+      <View style={[s.listFilters, compact && { width: '100%' }]}>
+        {filters.map(({ id, label }) => {
+          const selected = filter === id;
+          const pending = (id === 'others' || id === 'all') && (others.loading || others.failed);
+          return <Pressable key={id} accessibilityRole="button" accessibilityState={{ selected }} onPress={() => onFilter(id)}
+            style={[s.listFilter, compact && s.compactFilter, selected && s.chipSelected]}>
+            <Text style={[s.filterLabel, selected && { color: C.accent }]}>{label}</Text>
+            <Text style={[s.filterCount, selected && { color: C.accent }]}>{pending ? '–' : lists[id].length}</Text>
+          </Pressable>;
+        })}
+      </View>
+      <View style={[s.row, compact && { width: '100%' }]}>
+        <View style={[s.searchBox, compact && { flex: 1 }]}>
+          <Icon name="search" size={17} />
+          <TextInput accessibilityLabel="Search watchlist" placeholder="Find a film…" placeholderTextColor={C.muted}
+            value={search} onChangeText={onSearch} style={[s.searchInput, compact && { flex: 1, minWidth: 0 }]} />
+        </View>
+        <Pressable accessibilityRole="button" accessibilityLabel="Refresh other members’ films" disabled={others.loading}
+          onPress={others.reload} style={s.refreshButton}>
+          {others.loading ? <ActivityIndicator size="small" color={C.accent} /> : <Icon name="refresh-cw" size={16} color={C.text} />}
+        </Pressable>
+      </View>
+    </View>
+    {others.failed && <View accessibilityRole="alert" style={[s.row, { marginBottom: 22 }]}>
+      <Icon name="alert-circle" size={16} color={C.pink} />
+      <Text style={[s.smallMuted, { color: C.pink, flex: 1 }]}>Couldn’t load other members’ films.</Text>
+      <Button small label="Try again" onPress={others.reload} />
+    </View>}
+    <View style={[s.movieGrid, { columnGap: width >= 1050 ? '2.5%' : width > 650 ? '3%' : '4%' }]}>
+      {films.map(movie => {
+        const shared = otherIds.has(movie.id);
+        const saved = mineIds.has(movie.id);
+        const label = shared ? savedByLabel(saved) : saved ? 'Saved by you' : 'Watched';
+        return <Pressable key={movie.id} accessibilityRole="button" accessibilityLabel={`Details about ${movie.title}. ${label}`}
+          onPress={() => onDetails(movie)} style={[s.savedMovie, { width: width >= 1050 ? '23%' : width > 650 ? '31%' : '48%' }]}>
+          <View>
+            <Artwork movie={movie} style={s.savedPoster} />
+            <View style={s.savedRating}><Icon name="star" size={11} color={C.accent} /><Text style={s.savedRatingText}>{ratingText(movie)}</Text></View>
+            {shared && <View style={s.posterBadge}><SavedByBadge mine={saved} /></View>}
+          </View>
+          <Text numberOfLines={2} style={s.savedTitle}>{movie.title}</Text>
+          <Text style={s.smallMuted}>{movieMeta(movie)}</Text>
+        </Pressable>;
+      })}
+    </View>
+    {!films.length && !(includesOthers && (others.loading || others.failed)) && <View style={s.listEmpty}>
+      <Icon name={query ? 'search' : filter === 'others' ? 'users' : 'bookmark'} size={38} color={C.accent} />
+      <Text style={[s.sectionTitle, { textAlign: 'center' }]}>{query ? 'No films found' : filter === 'others' ? 'No saves from others yet'
+        : filter === 'watched' ? 'No watched films yet' : 'Your next movie night starts here.'}</Text>
+      <Text style={s.emptySearchText}>{query ? 'Try another title.' : filter === 'others' ? 'Films saved by other members will appear here.'
+        : filter === 'watched' ? 'Mark films as seen to keep track of what you’ve watched.' : 'Like a film in Discover to save it for later.'}</Text>
+      {!query && filter !== 'others' && <Button label="Discover films" primary onPress={onDiscover} />}
+    </View>}
+  </>;
 }
 
 function ActionButton({ icon, label, color, fill, large, disabled, onPress }: { icon: IconName; label: string; color: string; fill?: string; large?: boolean; disabled?: boolean; onPress: () => void }) {
@@ -298,8 +439,8 @@ const s = StyleSheet.create({
   root: { flex: 1, backgroundColor: C.bg }, shell: { flex: 1, flexDirection: 'row' }, main: { flex: 1, minWidth: 0 },
   sidebar: { width: 232, borderRightWidth: 1, borderColor: C.line, paddingHorizontal: 22, paddingTop: 34, paddingBottom: 24, backgroundColor: '#141517' },
   brand: { flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 55, paddingLeft: 10 }, brandMark: { backgroundColor: C.accent, width: 38, height: 38, borderRadius: 12, alignItems: 'center', justifyContent: 'center' }, brandText: { color: C.text, fontSize: 34, fontWeight: '800', letterSpacing: -1.6 },
-  navCaption: { color: '#737478', fontSize: 9, fontWeight: '700', letterSpacing: 1.8, marginBottom: 18, marginLeft: 14 }, nav: { gap: 7 }, navItem: { flexDirection: 'row', alignItems: 'center', paddingVertical: 15, paddingHorizontal: 15, borderRadius: 10, gap: 12 }, navSelected: { backgroundColor: '#252a1d' }, navLabel: { color: '#a5a5aa', fontWeight: '500', fontSize: 13 }, count: { marginLeft: 'auto', backgroundColor: '#30312d', paddingHorizontal: 7, paddingVertical: 2, borderRadius: 5 }, countText: { color: C.muted, fontSize: 11 },
-  comingNext: { marginTop: 46, padding: 17, borderWidth: 1, borderColor: C.line, borderRadius: 12, backgroundColor: '#1b1c1d' }, comingLabel: { color: '#dcddd3', fontSize: 12, fontWeight: '600' }, comingText: { color: C.muted, fontSize: 12, lineHeight: 19, marginTop: 13 }, soon: { marginTop: 17 }, soonText: { color: '#939b7e', fontSize: 7.5, letterSpacing: .6, fontWeight: '700' },
+  navCaption: { color: '#737478', fontSize: 9, fontWeight: '700', letterSpacing: 1.8, marginBottom: 18, marginLeft: 14 }, nav: { gap: 7 }, navItem: { flexDirection: 'row', alignItems: 'center', paddingVertical: 15, paddingHorizontal: 15, borderRadius: 10, gap: 12 }, navSelected: { backgroundColor: '#252a1d' }, navLabel: { color: '#a5a5aa', fontWeight: '500', fontSize: 13 }, count: { marginLeft: 'auto', flexDirection: 'row', alignItems: 'center', gap: 4, backgroundColor: '#30312d', paddingHorizontal: 7, paddingVertical: 2, borderRadius: 5 }, countText: { color: C.muted, fontSize: 11 },
+  comingNext: { marginTop: 46, padding: 17, borderWidth: 1, borderColor: C.line, borderRadius: 12, backgroundColor: '#1b1c1d' }, comingLabel: { color: '#dcddd3', fontSize: 12, fontWeight: '600' }, comingText: { color: C.muted, fontSize: 12, lineHeight: 19, marginVertical: 13 },
   profile: { borderTopWidth: 1, borderColor: C.line, paddingTop: 22, flexDirection: 'row', alignItems: 'center', gap: 10 }, avatar: { width: 34, height: 34, borderRadius: 17, backgroundColor: '#2a3020', alignItems: 'center', justifyContent: 'center' }, profileName: { color: C.text, fontSize: 12, marginBottom: 5 }, onlineDot: { width: 6, height: 6, borderRadius: 3, backgroundColor: C.accent },
   topbar: { minHeight: 80, borderBottomWidth: 1, borderColor: C.line, paddingHorizontal: 42, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12 }, topbarTitle: { color: C.text, fontSize: 12, fontWeight: '600' }, topbarSlash: { color: '#46474c', marginHorizontal: 8 }, soloPill: { flexDirection: 'row', alignItems: 'center', gap: 8, borderWidth: 1, borderColor: C.line, borderRadius: 20, paddingHorizontal: 13, paddingVertical: 8 }, soloText: { color: '#c4c6bf', fontSize: 10 }, row: { flexDirection: 'row', alignItems: 'center', gap: 9 }, smallMuted: { color: C.muted, fontSize: 11, lineHeight: 16 }, muted: { color: C.muted, fontSize: 14, lineHeight: 23 },
   content: { paddingHorizontal: 42, paddingTop: 34, paddingBottom: 24, maxWidth: 1280, width: '100%', alignSelf: 'center', flexGrow: 1 }, pageHeading: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12, marginBottom: 35 }, eyebrow: { color: '#b7bf9f', fontSize: 9, fontWeight: '700', letterSpacing: 2 }, tinyLine: { width: 18, height: 1, backgroundColor: C.accent }, heading: { color: C.text, fontSize: 36, letterSpacing: -1.4, fontWeight: '600', marginTop: 11, marginBottom: 8 },
@@ -313,7 +454,25 @@ const s = StyleSheet.create({
   toast: { position: 'absolute', bottom: 25, alignSelf: 'center', maxWidth: '90%', backgroundColor: '#292d23', borderWidth: 1, borderColor: '#4b5838', borderRadius: 12, paddingHorizontal: 20, paddingVertical: 15, flexDirection: 'row', gap: 10, alignItems: 'center', shadowColor: '#000', shadowRadius: 10, shadowOpacity: .25 }, toastText: { color: C.text, fontSize: 12, flexShrink: 1 }, errorBanner: { margin: 15, padding: 15, backgroundColor: '#3a2329', borderRadius: 8, flexDirection: 'row', alignItems: 'center', gap: 10 },
   modalBackdrop: { flex: 1, backgroundColor: '#000000b8', alignItems: 'center', justifyContent: 'center', padding: 20 }, modalPanel: { width: '100%', maxWidth: 540, maxHeight: '90%', backgroundColor: C.panel, borderRadius: 18, padding: 28, borderWidth: 1, borderColor: '#3a3b3f', overflow: 'hidden' }, modalHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 24 }, closeButton: { width: 35, height: 35, alignItems: 'center', justifyContent: 'center', borderRadius: 20, backgroundColor: '#292a2e' }, formTitle: { fontSize: 16, color: C.text, fontWeight: '500' }, formLabel: { fontSize: 9, letterSpacing: 1.5, fontWeight: '600', color: '#aaaaad', marginTop: 30, marginBottom: 13 },
   detailHero: { height: 285, overflow: 'hidden' }, detailClose: { position: 'absolute', top: 15, right: 15 }, detailHeroText: { position: 'absolute', bottom: 14, left: 28, right: 28 }, detailTitle: { color: C.text, fontSize: 32, letterSpacing: -1, fontWeight: '700' }, detailBody: { padding: 28, paddingTop: 5 }, tagline: { color: '#c2cba9', fontStyle: 'italic', fontSize: 13, marginTop: 23, lineHeight: 21 }, overview: { color: '#b9b9bd', fontSize: 14, lineHeight: 24, marginTop: 15, marginBottom: 10 }, detailLabel: { color: '#73767a', letterSpacing: 1.5, fontSize: 9, marginTop: 20 }, detailValue: { color: '#dddcd7', marginTop: 6, fontSize: 12, lineHeight: 20 },
-  listTools: { flexDirection: 'row', flexWrap: 'wrap', gap: 18, justifyContent: 'space-between', alignItems: 'center', marginBottom: 30 }, searchBox: { flexDirection: 'row', alignItems: 'center', gap: 9, paddingHorizontal: 13, borderWidth: 1, borderColor: C.line, borderRadius: 8, backgroundColor: C.panel }, searchInput: { color: C.text, fontSize: 12, paddingVertical: 12, width: 170, outlineWidth: 0 } as any, movieGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 20 }, savedMovie: { marginBottom: 10 }, savedPoster: { width: '100%', aspectRatio: 2 / 3, borderRadius: 10 }, savedRating: { position: 'absolute', top: 10, right: 10, backgroundColor: '#101113dd', padding: 6, borderRadius: 5, flexDirection: 'row', alignItems: 'center', gap: 4 }, savedRatingText: { color: C.text, fontSize: 10 }, savedTitle: { color: C.text, fontSize: 14, lineHeight: 20, fontWeight: '500', marginTop: 12, marginBottom: 4 }, listEmpty: { paddingVertical: 80, gap: 20, alignItems: 'center' },
+  listTools: { flexDirection: 'row', flexWrap: 'wrap', gap: 14, justifyContent: 'space-between', alignItems: 'center', marginBottom: 26 },
+  listFilters: { flexDirection: 'row', alignItems: 'stretch', gap: 6 },
+  listFilter: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, paddingVertical: 11, paddingHorizontal: 13, borderRadius: 8, borderWidth: 1, borderColor: C.line, backgroundColor: C.panel },
+  compactFilter: { flex: 1, flexDirection: 'column', gap: 4, paddingVertical: 9, paddingHorizontal: 2 },
+  filterLabel: { color: C.text, fontSize: 12, fontWeight: '500', textAlign: 'center' },
+  filterCount: { color: C.muted, fontSize: 11, fontWeight: '600' },
+  refreshButton: { width: 40, height: 40, alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: C.line, borderRadius: 8, backgroundColor: C.panel },
+  posterBadge: { position: 'absolute', left: 8, right: 8, bottom: 8, alignItems: 'flex-start' },
+  savedBadge: { alignSelf: 'flex-start', flexDirection: 'row', alignItems: 'center', gap: 5, paddingVertical: 6, paddingHorizontal: 9, borderRadius: 6, maxWidth: '100%' },
+  savedBadgeText: { color: C.bg, fontSize: 11, fontWeight: '700', flexShrink: 1 },
+  searchBox: { flexDirection: 'row', alignItems: 'center', gap: 9, paddingHorizontal: 13, borderWidth: 1, borderColor: C.line, borderRadius: 8, backgroundColor: C.panel },
+  searchInput: { color: C.text, fontSize: 12, paddingVertical: 12, width: 170, outlineWidth: 0 } as any,
+  movieGrid: { flexDirection: 'row', flexWrap: 'wrap', rowGap: 20 },
+  savedMovie: { marginBottom: 10 },
+  savedPoster: { width: '100%', aspectRatio: 2 / 3, borderRadius: 10 },
+  savedRating: { position: 'absolute', top: 10, right: 10, backgroundColor: '#101113dd', padding: 6, borderRadius: 5, flexDirection: 'row', alignItems: 'center', gap: 4 },
+  savedRatingText: { color: C.text, fontSize: 10 },
+  savedTitle: { color: C.text, fontSize: 14, lineHeight: 20, fontWeight: '500', marginTop: 12, marginBottom: 4 },
+  listEmpty: { paddingVertical: 80, gap: 20, alignItems: 'center' },
   statsRow: { flexDirection: 'row', gap: 12, marginBottom: 30 }, stat: { backgroundColor: C.panel, borderColor: C.line, borderWidth: 1, borderRadius: 12, padding: 18, flex: 1, gap: 10 }, statValue: { fontSize: 32, fontWeight: '600', color: C.text }, preferencesPanel: { padding: 26, backgroundColor: C.panel, borderWidth: 1, borderColor: C.line, borderRadius: 12 }, deviceNote: { flexDirection: 'row', gap: 15, marginTop: 30, maxWidth: 640 }, artFallback: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 20, gap: 12 }, fallbackTitle: { color: '#ffffffbb', fontSize: 18, textAlign: 'center', fontWeight: '600' },
 });
 

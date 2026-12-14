@@ -1,19 +1,19 @@
 # Frame
 
-A usable solo movie-discovery app built with **TypeScript, React Native / Expo, and Python / FastAPI**. The same frontend targets Android, iOS, and web.
+A movie-discovery app for a private group built with **TypeScript, React Native / Expo, and Python / FastAPI**. The same frontend targets Android, iOS, and web.
 
 **Konfiguracja logowania krok po kroku** — [Google, Supabase, Render, pierwsze konto i przebieg logowania](docs/logowanie-google.md).
 
 ## First version
 
 - Drag a movie card left to pass or right to save it. Buttons work on every platform; web also supports arrow keys and Z to undo.
-- Persistent watchlist, watched list, title search, and reversible voting.
+- Watchlist combines your saves with films saved by other approved members. Your watched list, passes, preferences and undo history stay private.
 - Genre, runtime, and rating filters with empty-state recovery.
 - Natural-language movie search in Discover, with swipeable Screenward results and persistent watchlist actions.
 - Recommendations learn genre affinity from likes and passes. Watched does not imply liked.
 - Movie detail sheets with synopsis, director, cast, and watchlist actions.
 - Responsive desktop layout and mobile bottom navigation.
-- Google sign-in through Supabase Auth. Approved users share one watchlist, preferences and undo history.
+- Google sign-in through Supabase Auth. Each approved account controls its own movie choices.
 - A curated 24-film demo catalogue works without API keys. Movie artwork loads from TMDB, with a local visual fallback if unavailable.
 
 ## Run locally
@@ -32,6 +32,12 @@ Open **http://localhost:8000**. FastAPI serves both the exported frontend and AP
 On Windows, `scripts/start.ps1` starts the built app. `scripts/start.ps1 -Build` also builds it. It detects the bundled Codex Node/pnpm runtime when those tools are not on PATH.
 
 For frontend development, run the API in one terminal and `pnpm web` in another. Expo web uses port 8081 and connects to the API on port 8000 by default.
+
+## Watchlist
+
+**All saved** shows each film once. **Mine** and **Others** filter the list by who saved it. A blue **Saved by others** badge marks films only other members saved. A green **You + others** badge marks films on both lists. **Watched** shows only your viewing history. You can search by title in any view.
+
+All accounts in `SUPABASE_ALLOWED_USER_IDS` can see one another’s current saves, including earlier saves and films found through Screenward. Opening Watchlist or pressing refresh fetches the other members’ films from `GET /api/watchlist/others` without identifying the accounts. Adding, removing or marking a film as watched only changes your own list. Removing an account from the allowlist excludes its saves from future requests.
 
 ## Natural-language movie search
 
@@ -65,7 +71,7 @@ For a Blueprint-managed service, sync the updated `render.yaml`. For a manually 
 - **Secrets** — set `OPENROUTER_API_KEY` to your OpenRouter key and `TMDB_API_KEY` to your TMDB **v3 API key**. FastAPI uses the first to interpret the query and passes the second to the Screenward child. Set these in Render's environment settings.
 - **Optional** — `OPENROUTER_MODEL` defaults to `openrouter/free`. Leave `SCREENWARD_ENTRYPOINT` unset for the managed build. Render supplies `PORT`. If your web frontend is on a different origin, set `CORS_ORIGINS` to that origin (comma-separated for multiple origins).
 
-Set the public Supabase URL and publishable key before building, and the allowed Supabase user UUIDs on the backend. For durable storage on Render Free, configure `DATABASE_URL` for PostgreSQL. [Authentication and database setup](docs/logowanie-google.md)
+Set the public Supabase URL and publishable key before building, and the allowed Supabase user UUIDs on the backend. Set `DATABASE_URL` to the PostgreSQL connection URL on Render. [Free Render Postgres databases expire 30 days after creation](https://render.com/docs/free#30-day-limit). [Authentication and database setup](docs/logowanie-google.md)
 
 Render's Debian runtime supplies Git, Node and npm, and makes uv available to Python services with a root `uv.lock`. The build fetches from GitHub, npm and the Python package index. The running service needs outbound HTTPS to OpenRouter and TMDB. [Render runtime tools](https://render.com/docs/native-runtimes#tools-and-utilities) · [Render uv support](https://render.com/docs/uv-version)
 
@@ -84,11 +90,13 @@ Native JavaScript bundles can be checked on Windows using `pnpm build:native`. T
 
 ## Persistence and configuration
 
-The backend defaults to `frame.db` (SQLite), which survives server restarts and is ignored by Git. `DATABASE_URL` can point to PostgreSQL using `postgresql+psycopg://...`. Set backend variables in the shell or start uvicorn with `--env-file .env`.
+The backend defaults to `frame.db` (SQLite), which survives server restarts and is ignored by Git. For PostgreSQL, `DATABASE_URL` accepts `postgresql://`, `postgres://` and `postgresql+psycopg://` URLs. Set backend variables in the shell or start uvicorn with `--env-file .env`.
 
 `CORS_ORIGINS` is a comma-separated allowlist; defaults allow the local Expo web app. `EXPO_PUBLIC_API_URL` is compiled into the frontend, so rebuild after changing it. With this variable unset, an exported web app uses its own origin.
 
-Signing in again restores access to the shared movie profile for approved users. Legacy anonymous records stay separate. **Your taste → Revisit passed films** resets passes for everyone using the shared profile.
+FastAPI uses the verified Supabase user ID (`sub`) to find the same profile across sessions and devices. **Pass**, **Watch it** and **Seen it** save one current choice per account and movie, including search results. **Undo** affects only that account. **Your taste → Revisit passed films** clears that account's passes and undo history.
+
+Existing SQLite and PostgreSQL databases need no schema migration. Each account starts with a fresh profile. Votes on the former shared profile (`default`) and anonymous device profiles have no verified owner, so they remain in the database separately.
 
 ## Verify
 
@@ -98,7 +106,7 @@ pnpm typecheck
 pnpm build:web
 ```
 
-Backend tests cover signed tokens, membership, shared data, legacy profile isolation, persistence, duplicate requests, undo, filtering, ranking and pass reset.
+Backend tests cover signed tokens, membership, isolation between accounts and legacy profiles, persistence, concurrent votes, undo, filtering, ranking and pass reset. They use temporary SQLite files by default. To run the same API tests on PostgreSQL, set `TEST_POSTGRES_URL` to a test database where the role can create schemas. Each test creates and removes its own schema.
 
 ## Project layout
 
@@ -112,8 +120,8 @@ Backend tests cover signed tokens, membership, shared data, legacy profile isola
 
 ## Scope and next steps
 
-The current release shares one movie profile across approved accounts. Shared matching and per-user movie data are future features. Before a public release, add rate limits, migrations (schema creation currently uses SQLAlchemy `create_all`), operational monitoring, and production hosting.
+Before a public release, add sharing controls for separate groups, rate limits, migrations (schema creation currently uses SQLAlchemy `create_all`), operational monitoring, and production hosting.
 
 The curated deck uses a finite local catalogue. Natural-language search retrieves TMDB metadata through Screenward and stores the returned cards for watchlists. Review TMDB attribution and licensing before commercial distribution. This product is not endorsed or certified by TMDB.
 
-The UI uses React Native's built-in Animated/PanResponder and local React state in this first version. Dedicated animation/server-state libraries and URL routing can be introduced as the app grows. PostgreSQL is supported but only SQLite is exercised by the included tests.
+The UI uses React Native's built-in Animated/PanResponder and local React state in this first version. Dedicated animation/server-state libraries and URL routing can be introduced as the app grows.

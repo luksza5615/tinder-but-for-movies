@@ -1,4 +1,4 @@
-"""Verify Supabase access tokens and authorize access to Frame's shared profile."""
+"""Verify Supabase access tokens and return the approved account's user ID."""
 from functools import lru_cache
 import os
 
@@ -7,6 +7,10 @@ from fastapi import Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 bearer = HTTPBearer(auto_error=False)
+
+
+def allowed_user_ids() -> set[str]:
+    return {entry.strip() for entry in os.getenv("SUPABASE_ALLOWED_USER_IDS", "").split(",") if entry.strip()}
 
 
 @lru_cache(maxsize=1)
@@ -48,7 +52,6 @@ def require_member(credentials: HTTPAuthorizationCredentials | None = Depends(be
         for entry in methods)
     if claims["role"] != "authenticated" or claims.get("is_anonymous") is True or not google_oauth:
         raise unauthorized
-    allowed = {entry.strip() for entry in os.getenv("SUPABASE_ALLOWED_USER_IDS", "").split(",") if entry.strip()}
-    if claims["sub"] not in allowed:
-        raise HTTPException(403, "This account does not have access to the shared Frame profile. Contact the owner.")
+    if claims["sub"] not in allowed_user_ids():
+        raise HTTPException(403, "This account does not have access to Frame. Contact the owner.")
     return claims["sub"]

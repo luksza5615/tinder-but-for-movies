@@ -1,4 +1,5 @@
-"""Frame's movie API. Approved accounts use one shared movie profile."""
+"""Frame's movie API. Each approved Supabase account has its own profile."""
+from collections.abc import Collection
 from contextlib import asynccontextmanager
 import json
 import os
@@ -9,20 +10,29 @@ from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import JSON, ForeignKey, Integer, String, UniqueConstraint, create_engine, select
+from sqlalchemy import JSON, ForeignKey, Integer, String, UniqueConstraint, create_engine, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
-from backend.auth import require_member
+from backend.auth import allowed_user_ids, require_member
 from backend.movie_search import SearchError, search_movies, verify_screenward
 
 ROOT = Path(__file__).resolve().parent.parent
 MOVIES = json.loads((Path(__file__).parent / "catalogue.json").read_text(encoding="utf-8"))
 MOVIE_MAP = {m["id"]: m for m in MOVIES}
 GENRES = sorted({g for m in MOVIES for g in m["genres"]})
-DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{ROOT / 'frame.db'}")
-engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {})
+
+
+def database_engine(url: str):
+    if url.startswith("sqlite"):
+        return create_engine(url, connect_args={"check_same_thread": False})
+    if url.startswith(("postgres://", "postgresql://")):
+        url = "postgresql+psycopg://" + url.split("://", 1)[1]
+    return create_engine(url, pool_pre_ping=True)
+
+
+engine = database_engine(os.getenv("DATABASE_URL", f"sqlite:///{ROOT / 'frame.db'}"))
 SessionLocal = sessionmaker(engine, expire_on_commit=False)
 
 
@@ -83,30 +93,36 @@ def get_db():
         yield db
 
 
-# Outside the SHA-256 namespace used by legacy device profiles.
-DEFAULT_PROFILE = "default"
+def profile_key(member: str = Depends(require_member)) -> str:
+    # Reuse the unique column without matching "default" or legacy device SHA-256 hashes.
+    return f"supabase:{member}"
 
 
-def default_profile_insert(db: Session):
+def profile_insert(db: Session, key: str):
     insert = sqlite_insert if db.get_bind().dialect.name == "sqlite" else pg_insert
-    return insert(Profile).values(token_hash=DEFAULT_PROFILE)
+    return insert(Profile).values(token_hash=key)
 
 
-def get_default_profile(_member: str = Depends(require_member), db: Session = Depends(get_db)):
-    query = select(Profile).where(Profile.token_hash == DEFAULT_PROFILE)
+def get_profile(key: str = Depends(profile_key), db: Session = Depends(get_db)):
+    query = select(Profile).where(Profile.token_hash == key)
     profile = db.scalar(query)
     if profile is None:
-        db.execute(default_profile_insert(db).on_conflict_do_nothing(index_elements=["token_hash"]))
+        db.execute(profile_insert(db, key).on_conflict_do_nothing(index_elements=["token_hash"]))
         db.commit()
         profile = db.scalars(query).one()
     return profile
 
 
-def lock_default_profile(_member: str = Depends(require_member), db: Session = Depends(get_db)):
-    # Acquire the shared row for the whole mutation, including its undo event.
-    # Starting with a write also serializes writers in SQLite.
-    statement = default_profile_insert(db).on_conflict_do_update(
-        index_elements=["token_hash"], set_={"token_hash": DEFAULT_PROFILE})
+def lock_profile(key: str = Depends(profile_key), db: Session = Depends(get_db)):
+    # Lock this account through the entire mutation, including its undo event.
+    # PostgreSQL can lock an existing row without rewriting it on every vote.
+    if db.get_bind().dialect.name == "postgresql":
+        profile = db.scalar(select(Profile).where(Profile.token_hash == key).with_for_update())
+        if profile is not None:
+            return profile
+    # Serialize SQLite writers and handle concurrent first writes on both databases.
+    statement = profile_insert(db, key).on_conflict_do_update(
+        index_elements=["token_hash"], set_={"token_hash": key})
     return db.scalars(statement.returning(Profile)).one()
 
 
@@ -126,8 +142,7 @@ class MovieQuery(BaseModel):
     query: str = Field(min_length=1, max_length=500)
 
 
-def voted_movies(db: Session, votes: list[Vote]) -> dict[int, dict]:
-    ids = {v.movie_id for v in votes}
+def movie_cards(db: Session, ids: Collection[int]) -> dict[int, dict]:
     cards = {i: MOVIE_MAP[i] for i in ids if i in MOVIE_MAP}
     if ids:
         rows = db.execute(select(DiscoveredMovie.id, DiscoveredMovie.card).where(DiscoveredMovie.id.in_(ids)))
@@ -141,16 +156,31 @@ def health():
 
 
 @app.get("/api/state")
-def state(profile: Profile = Depends(get_default_profile), db: Session = Depends(get_db)):
+def state(profile: Profile = Depends(get_profile), db: Session = Depends(get_db)):
     votes = db.scalars(select(Vote).where(Vote.profile_id == profile.id).order_by(Vote.id.desc())).all()
-    cards = voted_movies(db, votes)
+    cards = movie_cards(db, {v.movie_id for v in votes})
     return {"preferences": profile.preferences, "genres": GENRES, "catalogue_size": len(MOVIES),
             "votes": [{"movie": cards[v.movie_id], "action": v.action} for v in votes],
             "can_undo": db.scalar(select(Event.id).where(Event.profile_id == profile.id).limit(1)) is not None}
 
 
+@app.get("/api/watchlist/others")
+def other_watchlists(member: str = Depends(require_member), db: Session = Depends(get_db)):
+    # Only current members share saves. Never expose account identifiers or other actions.
+    keys = [profile_key(other) for other in allowed_user_ids() if other != member]
+    if not keys:
+        return []
+    ids = db.scalars(
+        select(Vote.movie_id).join(Profile)
+        .where(Profile.token_hash.in_(keys), Vote.action == "like")
+        .group_by(Vote.movie_id).order_by(func.max(Vote.id).desc())
+    ).all()
+    cards = movie_cards(db, ids)
+    return [cards[movie_id] for movie_id in ids]
+
+
 @app.put("/api/preferences")
-def preferences(value: Preferences, profile: Profile = Depends(lock_default_profile), db: Session = Depends(get_db)):
+def preferences(value: Preferences, profile: Profile = Depends(lock_profile), db: Session = Depends(get_db)):
     if any(g not in GENRES for g in value.genres):
         raise HTTPException(422, "Unknown genre.")
     profile.preferences = value.model_dump()
@@ -159,10 +189,10 @@ def preferences(value: Preferences, profile: Profile = Depends(lock_default_prof
 
 
 @app.get("/api/recommendations")
-def recommendations(profile: Profile = Depends(get_default_profile), db: Session = Depends(get_db)):
+def recommendations(profile: Profile = Depends(get_profile), db: Session = Depends(get_db)):
     votes = db.scalars(select(Vote).where(Vote.profile_id == profile.id)).all()
-    cards = voted_movies(db, votes)
     seen = {v.movie_id for v in votes}
+    cards = movie_cards(db, seen)
     affinity: dict[str, float] = {}
     for vote in votes:
         for genre in cards[vote.movie_id]["genres"]:
@@ -201,7 +231,7 @@ async def movie_search(value: MovieQuery, _member: str = Depends(require_member)
 
 
 @app.post("/api/votes")
-def vote(value: VoteInput, profile: Profile = Depends(lock_default_profile), db: Session = Depends(get_db)):
+def vote(value: VoteInput, profile: Profile = Depends(lock_profile), db: Session = Depends(get_db)):
     if value.movie_id not in MOVIE_MAP and db.get(DiscoveredMovie, value.movie_id) is None:
         raise HTTPException(404, "Movie not found.")
     current = db.scalar(select(Vote).where(Vote.profile_id == profile.id, Vote.movie_id == value.movie_id))
@@ -217,7 +247,7 @@ def vote(value: VoteInput, profile: Profile = Depends(lock_default_profile), db:
 
 
 @app.post("/api/undo")
-def undo(profile: Profile = Depends(lock_default_profile), db: Session = Depends(get_db)):
+def undo(profile: Profile = Depends(lock_profile), db: Session = Depends(get_db)):
     event = db.scalar(select(Event).where(Event.profile_id == profile.id).order_by(Event.id.desc()).limit(1))
     if event is None:
         raise HTTPException(409, "Nothing to undo yet.")
@@ -233,7 +263,7 @@ def undo(profile: Profile = Depends(lock_default_profile), db: Session = Depends
 
 
 @app.delete("/api/history/passes")
-def reset_passes(profile: Profile = Depends(lock_default_profile), db: Session = Depends(get_db)):
+def reset_passes(profile: Profile = Depends(lock_profile), db: Session = Depends(get_db)):
     for value in db.scalars(select(Vote).where(Vote.profile_id == profile.id, Vote.action == "pass")).all():
         db.delete(value)
     # Reset invalidates the undo chain. Likes and watched movies stay intact.

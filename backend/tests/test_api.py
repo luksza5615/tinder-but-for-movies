@@ -1,17 +1,19 @@
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.schema import CreateSchema, DropSchema
 
 from backend.auth import signing_keys
-from backend.main import Base, MOVIES, Profile, app, get_db
+from backend.main import Base, Event, MOVIES, Profile, Vote, app, database_engine, get_db
 from backend.movie_search import SearchError
 
 
@@ -22,11 +24,23 @@ SIGNER = ec.generate_private_key(ec.SECP256R1())
 
 
 @pytest.fixture
-def db_sessions():
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
-    Base.metadata.create_all(engine)
-    yield sessionmaker(engine, expire_on_commit=False)
-    engine.dispose()
+def db_sessions(tmp_path):
+    # Separate connections for concurrent requests, on either database engine.
+    postgres_url = os.getenv("TEST_POSTGRES_URL")
+    engine = database_engine(postgres_url or f"sqlite:///{tmp_path / 'frame.db'}")
+    if postgres_url:
+        schema = f"frame_test_{uuid4().hex}"
+        with engine.begin() as conn:
+            conn.execute(CreateSchema(schema))
+        engine = engine.execution_options(schema_translate_map={None: schema})
+    try:
+        Base.metadata.create_all(engine)
+        yield sessionmaker(engine, expire_on_commit=False)
+    finally:
+        if postgres_url:
+            with engine.begin() as conn:
+                conn.execute(DropSchema(schema, cascade=True))
+        engine.dispose()
 
 
 @pytest.fixture
@@ -63,18 +77,64 @@ def test_render_startup_checks_mcp_even_before_first_search(monkeypatch):
         assert client.get("/api/health").json()["status"] == "ok"
 
 
-def test_authentication_and_shared_profile(client):
+def test_authentication_and_personal_profiles(client):
     assert client.get("/api/state", headers={"Authorization": "Bearer invalid"}).status_code == 401
     assert client.post("/api/profiles").status_code in (404, 405)
     a, b = member_headers(), member_headers(MEMBER_B)
-    client.post("/api/votes", headers=a, json={"movie_id": MOVIES[0]["id"], "action": "like"})
-    assert len(client.get("/api/state", headers=b).json()["votes"]) == 1
-    assert client.post("/api/undo", headers=b).status_code == 200
-    assert client.get("/api/state", headers=a).json()["votes"] == []
+    movie = MOVIES[0]
+    client.post("/api/votes", headers=a, json={"movie_id": movie["id"], "action": "like"}).raise_for_status()
+    state_b = client.get("/api/state", headers=b).json()
+    assert state_b["votes"] == [] and not state_b["can_undo"]
+    assert client.post("/api/undo", headers=b).status_code == 409
+    assert movie["id"] in [m["id"] for m in client.get("/api/recommendations", headers=b).json()]
+
+    client.post("/api/votes", headers=b, json={"movie_id": movie["id"], "action": "pass"}).raise_for_status()
+    # The same Supabase subject keeps its profile across sessions and email changes.
+    new_a = member_headers(session_id=str(uuid4()), email="updated@example.org")
+    assert client.get("/api/state", headers=new_a).json()["votes"] == [{"movie": movie, "action": "like"}]
+    client.post("/api/votes", headers=new_a, json={"movie_id": movie["id"], "action": "watched"}).raise_for_status()
+    assert client.get("/api/state", headers=b).json()["votes"] == [{"movie": movie, "action": "pass"}]
+    client.post("/api/undo", headers=b).raise_for_status()
+    assert client.get("/api/state", headers=b).json()["votes"] == []
+    assert client.get("/api/state", headers=a).json()["votes"] == [{"movie": movie, "action": "watched"}]
+
+
+def test_other_watchlists_only_share_current_saves(client):
+    a, b = member_headers(), member_headers(MEMBER_B)
+    path = "/api/watchlist/others"
+    mine, theirs, both, passed, watched = MOVIES[:5]
+    for headers, movie, action in [
+        (a, mine, "like"), (a, both, "like"), (b, theirs, "like"),
+        (b, both, "like"), (b, passed, "pass"), (b, watched, "watched"),
+    ]:
+        client.post("/api/votes", headers=headers, json={"movie_id": movie["id"], "action": action}).raise_for_status()
+
+    assert client.get(path, headers=a).json() == [both, theirs]
+    assert client.get(path, headers=b).json() == [both, mine]
+    client.post("/api/votes", headers=a, json={"movie_id": both["id"], "action": "watched"}).raise_for_status()
+    assert client.get(path, headers=b).json() == [mine]
+    assert client.get(path, headers=a).json() == [both, theirs]
+    client.post("/api/undo", headers=a).raise_for_status()
+    assert client.get(path, headers=b).json() == [both, mine]
+
+
+def test_other_watchlists_deduplicate_and_respect_membership(client, monkeypatch):
+    third = str(uuid4())
+    monkeypatch.setenv("SUPABASE_ALLOWED_USER_IDS", f"{MEMBER_A}, {MEMBER_B}, {third}")
+    for member, movie in [(MEMBER_B, MOVIES[0]), (third, MOVIES[0]), (third, MOVIES[1])]:
+        client.post("/api/votes", headers=member_headers(member),
+                    json={"movie_id": movie["id"], "action": "like"}).raise_for_status()
+    path = "/api/watchlist/others"
+    headers = member_headers()
+    assert client.get(path, headers=headers).json() == [MOVIES[1], MOVIES[0]]
+    monkeypatch.setenv("SUPABASE_ALLOWED_USER_IDS", f"{MEMBER_A}, {MEMBER_B}")
+    assert client.get(path, headers=headers).json() == [MOVIES[0]]
+    monkeypatch.setenv("SUPABASE_ALLOWED_USER_IDS", MEMBER_A)
+    assert client.get(path, headers=headers).json() == []
 
 
 @pytest.mark.parametrize(("method", "path"), [
-    ("GET", "state"), ("GET", "recommendations"), ("PUT", "preferences"), ("POST", "votes"),
+    ("GET", "state"), ("GET", "watchlist/others"), ("GET", "recommendations"), ("PUT", "preferences"), ("POST", "votes"),
     ("POST", "undo"), ("DELETE", "history/passes"), ("POST", "movies/search")])
 def test_protected_routes_require_membership(client, method, path):
     assert client.request(method, f"/api/{path}").status_code == 401
@@ -101,32 +161,38 @@ def test_deny_by_default_and_unavailable_verifier(client, monkeypatch):
     assert client.get("/api/state", headers=member_headers()).status_code == 503
 
 
-def test_legacy_profile_stays_private(client, db_sessions):
+@pytest.mark.parametrize("old_key", ["default", "a" * 64])
+def test_legacy_profile_stays_private(client, db_sessions, old_key):
     with db_sessions() as db:
-        db.add(Profile(token_hash="a" * 64, preferences={"genres": ["Drama"], "min_rating": 9, "max_runtime": 90}))
+        old = Profile(token_hash=old_key, preferences={"genres": ["Drama"], "min_rating": 9, "max_runtime": 90})
+        db.add(old)
+        db.flush()
+        db.add(Vote(profile_id=old.id, movie_id=MOVIES[0]["id"], action="pass"))
+        db.add(Vote(profile_id=old.id, movie_id=MOVIES[1]["id"], action="like"))
+        db.add(Event(profile_id=old.id, movie_id=MOVIES[0]["id"]))
         db.commit()
-    assert client.get("/api/state", headers=member_headers()).json()["preferences"]["genres"] == []
+    headers = member_headers()
+    state = client.get("/api/state", headers=headers).json()
+    assert state["preferences"]["genres"] == []
+    assert state["votes"] == [] and not state["can_undo"]
+    assert client.get("/api/watchlist/others", headers=headers).json() == []
+    client.delete("/api/history/passes", headers=headers).raise_for_status()
+    with db_sessions() as db:
+        assert db.scalars(select(Vote.profile_id)).all() == [old.id, old.id]
+        assert db.scalar(select(Event.profile_id)) == old.id
 
 
-def test_concurrent_members_saving_same_film_create_one_undo(client, tmp_path):
-    engine = create_engine(f"sqlite:///{tmp_path / 'shared.db'}")
-    Base.metadata.create_all(engine)
-    factory = sessionmaker(engine)
-    def file_db():
-        with factory() as db:
-            yield db
-    app.dependency_overrides[get_db] = file_db
+def test_concurrent_votes_create_one_undo_per_member(client):
     def save(member):
         response = client.post("/api/votes", headers=member_headers(member),
                                json={"movie_id": MOVIES[0]["id"], "action": "like"})
         response.raise_for_status()
-    try:
-        with ThreadPoolExecutor(max_workers=4) as threads:
-            list(threads.map(save, [MEMBER_A, MEMBER_B] * 3))
-        assert client.post("/api/undo", headers=member_headers()).status_code == 200
-        assert client.post("/api/undo", headers=member_headers(MEMBER_B)).status_code == 409
-    finally:
-        engine.dispose()
+    with ThreadPoolExecutor(max_workers=4) as threads:
+        list(threads.map(save, [MEMBER_A, MEMBER_B] * 3))
+    for member in (MEMBER_A, MEMBER_B):
+        headers = member_headers(member)
+        assert client.post("/api/undo", headers=headers).status_code == 200
+        assert client.post("/api/undo", headers=headers).status_code == 409
 
 
 def test_vote_persistence_exclusion_and_undo(client):
@@ -153,6 +219,8 @@ def test_retry_is_idempotent(client):
 
 def test_filters_and_empty_results(client):
     headers = member_headers()
+    other = member_headers(MEMBER_B)
+    initial = client.get("/api/recommendations", headers=other).json()
     prefs = {"genres": ["Sci-Fi"], "max_runtime": 120, "min_rating": 8}
     assert client.put("/api/preferences", headers=headers, json=prefs).status_code == 200
     movies = client.get("/api/recommendations", headers=headers).json()
@@ -160,6 +228,7 @@ def test_filters_and_empty_results(client):
     assert all("Sci-Fi" in m["genres"] and m["runtime"] <= 120 and m["rating"] >= 8 for m in movies)
     client.put("/api/preferences", headers=headers, json={**prefs, "max_runtime": 60})
     assert client.get("/api/recommendations", headers=headers).json() == []
+    assert client.get("/api/recommendations", headers=other).json() == initial
     assert client.put("/api/preferences", headers=headers, json={**prefs, "genres": ["invalid"]}).status_code == 422
 
 
@@ -174,12 +243,17 @@ def test_personalized_ranking(client):
 
 def test_reset_passes_preserves_watchlist_and_watched(client):
     headers = member_headers()
+    other = member_headers(MEMBER_B)
+    client.post("/api/votes", headers=other, json={"movie_id": MOVIES[1]["id"], "action": "pass"}).raise_for_status()
     for movie, action in zip(MOVIES, ["like", "pass", "watched"]):
         client.post("/api/votes", headers=headers, json={"movie_id": movie["id"], "action": action})
     assert client.delete("/api/history/passes", headers=headers).status_code == 200
     state = client.get("/api/state", headers=headers).json()
     assert {v["action"] for v in state["votes"]} == {"like", "watched"}
     assert not state["can_undo"]
+    state_b = client.get("/api/state", headers=other).json()
+    assert state_b["votes"] == [{"movie": MOVIES[1], "action": "pass"}]
+    assert state_b["can_undo"]
 
 
 def test_invalid_votes(client):
@@ -214,7 +288,11 @@ def test_search_results_support_persistent_votes_and_undo(client, monkeypatch):
         assert result.status_code == 200 and result.json()["movies"] == [movie]
     client.post("/api/votes", headers=a, json={"movie_id": movie["id"], "action": "like"}).raise_for_status()
     assert client.get("/api/state", headers=a).json()["votes"] == [{"movie": movie, "action": "like"}]
-    assert client.get("/api/state", headers=b).json()["votes"] == [{"movie": movie, "action": "like"}]
+    assert client.get("/api/state", headers=b).json()["votes"] == []
+    assert client.get("/api/watchlist/others", headers=b).json() == [movie]
+    client.post("/api/votes", headers=b, json={"movie_id": movie["id"], "action": "watched"}).raise_for_status()
     assert client.get("/api/recommendations", headers=a).json()
     assert client.post("/api/undo", headers=a).json() == {"movie_id": movie["id"]}
+    assert client.get("/api/watchlist/others", headers=b).json() == []
     assert client.get("/api/state", headers=a).json()["votes"] == []
+    assert client.get("/api/state", headers=b).json()["votes"] == [{"movie": movie, "action": "watched"}]

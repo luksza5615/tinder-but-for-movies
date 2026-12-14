@@ -22,7 +22,7 @@ export class AccessError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }
 
-async function request<T>(path: string, method = 'GET', body?: unknown, timeout = 75000): Promise<T> {
+async function request<T>(userId: string, path: string, method = 'GET', body?: unknown, timeout = 75000): Promise<T> {
   const endpoint = new URL(base);
   if (endpoint.protocol !== 'https:' && !(endpoint.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(endpoint.hostname))) {
     throw new Error('Use an HTTPS API address or localhost to sign in securely.');
@@ -30,6 +30,8 @@ async function request<T>(path: string, method = 'GET', body?: unknown, timeout 
   const { data, error: sessionError } = await authClient().getSession();
   if (sessionError) throw sessionError;
   if (!data.session) throw new AccessError(401, 'Please sign in with Google.');
+  // Another tab can switch accounts before this screen receives the auth event.
+  if (data.session.user.id !== userId) throw new AccessError(401, 'Your account has changed. Please reload Frame.');
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(), timeout);
   try {
@@ -52,13 +54,14 @@ async function request<T>(path: string, method = 'GET', body?: unknown, timeout 
   } finally { clearTimeout(timer); }
 }
 
-export const api = {
-  state: () => request<State>('/api/state'),
-  recommendations: () => request<Movie[]>('/api/recommendations'),
-  searchMovies: (query: string) => request<MovieSearch>('/api/movies/search', 'POST', { query }, 60000),
-  vote: (movie: Movie, action: Action) => request('/api/votes', 'POST', { movie_id: movie.id, action }),
-  undo: () => request<{ movie_id: number }>('/api/undo', 'POST'),
-  preferences: (preferences: Preferences) => request('/api/preferences', 'PUT', preferences),
-  resetPasses: () => request('/api/history/passes', 'DELETE'),
-};
+export const apiForUser = (userId: string) => ({
+  state: () => request<State>(userId, '/api/state'),
+  otherWatchlists: () => request<Movie[]>(userId, '/api/watchlist/others'),
+  recommendations: () => request<Movie[]>(userId, '/api/recommendations'),
+  searchMovies: (query: string) => request<MovieSearch>(userId, '/api/movies/search', 'POST', { query }, 60000),
+  vote: (movie: Movie, action: Action) => request(userId, '/api/votes', 'POST', { movie_id: movie.id, action }),
+  undo: () => request<{ movie_id: number }>(userId, '/api/undo', 'POST'),
+  preferences: (preferences: Preferences) => request(userId, '/api/preferences', 'PUT', preferences),
+  resetPasses: () => request(userId, '/api/history/passes', 'DELETE'),
+});
 export const poster = (movie: Movie) => `https://image.tmdb.org/t/p/w780${movie.poster}`;
