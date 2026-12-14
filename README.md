@@ -2,6 +2,8 @@
 
 A usable solo movie-discovery app built with **TypeScript, React Native / Expo, and Python / FastAPI**. The same frontend targets Android, iOS, and web.
 
+**Konfiguracja logowania krok po kroku** — [Google, Supabase, Render, pierwsze konto i przebieg logowania](docs/logowanie-google.md).
+
 ## First version
 
 - Drag a movie card left to pass or right to save it. Buttons work on every platform; web also supports arrow keys and Z to undo.
@@ -11,18 +13,18 @@ A usable solo movie-discovery app built with **TypeScript, React Native / Expo, 
 - Recommendations learn genre affinity from likes and passes. Watched does not imply liked.
 - Movie detail sheets with synopsis, director, cast, and watchlist actions.
 - Responsive desktop layout and mobile bottom navigation.
-- Anonymous device profiles: a random bearer token identifies each profile; only its hash is stored in the database.
+- Google sign-in through Supabase Auth. Approved users share one watchlist, preferences and undo history.
 - A curated 24-film demo catalogue works without API keys. Movie artwork loads from TMDB, with a local visual fallback if unavailable.
 
 ## Run locally
 
-Requirements: Python 3.11+, uv, Node.js 20.19+ (22 LTS recommended), and pnpm.
+Requirements: Python 3.11+, uv, Node.js 22.12+ and pnpm 11. Configure Supabase and the allowed accounts in `.env` using [the sign-in guide](docs/logowanie-google.md).
 
 ```sh
 uv sync --dev
 pnpm install
 pnpm build:web
-uv run uvicorn backend.main:app --host 127.0.0.1 --port 8000
+uv run uvicorn backend.main:app --env-file .env --host 127.0.0.1 --port 8000
 ```
 
 Open **http://localhost:8000**. FastAPI serves both the exported frontend and API. API documentation is at `/docs`. Keep the terminal running while using the app.
@@ -52,7 +54,7 @@ Screenward's discovery tool supports original language, year, genre, minimum rat
 
 ## Deploy the FastAPI backend to Render
 
-The Free web service builds Screenward with the backend on every deploy. Each interpreted search starts a Node subprocess over stdio. Only FastAPI listens on a port.
+The Free web service builds Screenward and exports the Expo website on every deploy. FastAPI serves the website and API on one origin. Each interpreted search starts a Node subprocess over stdio.
 
 For a Blueprint-managed service, sync the updated `render.yaml`. For a manually created **Python 3 Web Service**, set the command in **Settings → Build & Deploy** and deploy the commit containing the script. Leave **Root Directory** blank to use the repository root. [Render build commands](https://render.com/docs/deploys#build-command)
 
@@ -63,7 +65,7 @@ For a Blueprint-managed service, sync the updated `render.yaml`. For a manually 
 - **Secrets** — set `OPENROUTER_API_KEY` to your OpenRouter key and `TMDB_API_KEY` to your TMDB **v3 API key**. FastAPI uses the first to interpret the query and passes the second to the Screenward child. Set these in Render's environment settings.
 - **Optional** — `OPENROUTER_MODEL` defaults to `openrouter/free`. Leave `SCREENWARD_ENTRYPOINT` unset for the managed build. Render supplies `PORT`. If your web frontend is on a different origin, set `CORS_ORIGINS` to that origin (comma-separated for multiple origins).
 
-This configuration deploys the API. A separately hosted Expo web build needs `EXPO_PUBLIC_API_URL` set to the Render API origin when building the frontend. For an existing service that also serves Expo, retain its frontend build steps in the Build Command. To persist watchlists across deployments, set `DATABASE_URL` to your PostgreSQL connection string using the `postgresql+psycopg://` scheme, or point SQLite at an attached persistent disk.
+Set the public Supabase URL and publishable key before building, and the allowed Supabase user UUIDs on the backend. For durable storage on Render Free, configure `DATABASE_URL` for PostgreSQL. [Authentication and database setup](docs/logowanie-google.md)
 
 Render's Debian runtime supplies Git, Node and npm, and makes uv available to Python services with a root `uv.lock`. The build fetches from GitHub, npm and the Python package index. The running service needs outbound HTTPS to OpenRouter and TMDB. [Render runtime tools](https://render.com/docs/native-runtimes#tools-and-utilities) · [Render uv support](https://render.com/docs/uv-version)
 
@@ -76,12 +78,7 @@ Render's Debian runtime supplies Git, Node and npm, and makes uv available to Py
 
 ## Android and iOS
 
-The native source is included; app-store binaries are not included. Use an **Expo SDK 55-compatible Expo Go** or a development build.
-
-1. Set `EXPO_PUBLIC_API_URL=http://YOUR_COMPUTER_LAN_IP:8000` in `.env` (see `.env.example`). Do not use localhost on a physical phone.
-2. Run `uv run uvicorn backend.main:app --host 0.0.0.0 --port 8000`.
-3. Run `pnpm start`, then open the project on a device on the same network. Allow local network access through the firewall if requested.
-4. `pnpm android` can open an installed Android emulator. iOS Simulator requires macOS; iOS cloud builds can be made with Expo EAS and an Apple developer account.
+For installed apps, use a build with Frame's `frame://login-callback` scheme and a reachable HTTPS API. The mobile browser uses the regular web deployment. [Native build and callback setup](docs/logowanie-google.md#uruchomienie-lokalne-i-telefony)
 
 Native JavaScript bundles can be checked on Windows using `pnpm build:native`. This is not a substitute for device testing.
 
@@ -91,7 +88,7 @@ The backend defaults to `frame.db` (SQLite), which survives server restarts and 
 
 `CORS_ORIGINS` is a comma-separated allowlist; defaults allow the local Expo web app. `EXPO_PUBLIC_API_URL` is compiled into the frontend, so rebuild after changing it. With this variable unset, an exported web app uses its own origin.
 
-Your browser/device stores its anonymous token. Clearing app storage loses access to that profile; there is no account recovery or cross-device sync in this version. The local database retains its records. Do not clear browser storage to reset recommendations: use **Your taste → Revisit passed films** instead.
+Signing in again restores access to the shared movie profile for approved users. Legacy anonymous records stay separate. **Your taste → Revisit passed films** resets passes for everyone using the shared profile.
 
 ## Verify
 
@@ -101,19 +98,21 @@ pnpm typecheck
 pnpm build:web
 ```
 
-Backend tests cover profile isolation, authentication, persistence, duplicate-request handling, undo, filtering, personalized ranking, invalid input, and pass reset preserving saved/watched movies.
+Backend tests cover signed tokens, membership, shared data, legacy profile isolation, persistence, duplicate requests, undo, filtering, ranking and pass reset.
 
 ## Project layout
 
 - `App.tsx`: universal UI, navigation, gesture deck, detail sheets, watchlist, and filters.
-- `src/api.ts`: typed API client and device identity.
+- `src/auth.ts`: Supabase session lifecycle and Google OAuth callbacks.
+- `src/api.ts`: typed API client with session access tokens.
+- `backend/auth.py`: access-token verification and membership checks.
 - `backend/main.py`: FastAPI endpoints, SQLAlchemy persistence, and recommendation ranking.
 - `backend/catalogue.json`: curated demo films; ratings are static sample values, not a live feed.
 - `backend/tests/`: API integration tests with an isolated database.
 
 ## Scope and next steps
 
-This is a local solo MVP. Shared matching is visibly marked as coming later. Before a public release, add managed account authentication, recovery, rate limits, migrations (schema creation currently uses SQLAlchemy `create_all`), operational monitoring, and production hosting. Add session and membership tables for shared matching, keeping session votes distinct from long-term preferences.
+The current release shares one movie profile across approved accounts. Shared matching and per-user movie data are future features. Before a public release, add rate limits, migrations (schema creation currently uses SQLAlchemy `create_all`), operational monitoring, and production hosting.
 
 The curated deck uses a finite local catalogue. Natural-language search retrieves TMDB metadata through Screenward and stores the returned cards for watchlists. Review TMDB attribution and licensing before commercial distribution. This product is not endorsed or certified by TMDB.
 

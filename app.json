@@ -6,6 +6,7 @@
     "orientation": "portrait",
     "userInterfaceStyle": "dark",
     "scheme": "frame",
+    "plugins": ["expo-secure-store"],
     "ios": { "supportsTablet": true, "bundleIdentifier": "com.frame.movies" },
     "android": { "package": "com.frame.movies" },
     "web": { "bundler": "metro", "name": "Frame — Find your next favourite movie", "output": "single" }

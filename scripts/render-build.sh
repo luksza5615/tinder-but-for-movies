@@ -10,3 +10,6 @@ stage="install Screenward"
 bash scripts/install-screenward.sh
 stage="verify Screenward MCP"
 uv run --no-sync python -m scripts.check_screenward
+stage="build Expo web"
+npx --yes pnpm@11.25.0 install --frozen-lockfile
+npx --yes pnpm@11.25.0 run build:web

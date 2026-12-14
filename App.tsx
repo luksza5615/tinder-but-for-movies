@@ -1,13 +1,15 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  ActivityIndicator, Animated, Image, Linking, Modal, PanResponder, Platform, Pressable,
+  ActivityIndicator, Animated, AppState, Image, Linking, Modal, PanResponder, Platform, Pressable,
   ScrollView, StatusBar, StyleSheet, Text, TextInput, useWindowDimensions, View,
 } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
 import createIconSet from '@expo/vector-icons/createIconSet';
 import FeatherGlyphs from '@expo/vector-icons/build/vendor/react-native-vector-icons/glyphmaps/Feather.json';
-import { Action, api, Movie, MovieSearch, poster, Preferences, State } from './src/api';
+import { AccessError, Action, api, Movie, MovieSearch, poster, Preferences, State } from './src/api';
+import type { Session } from '@supabase/auth-js';
+import { authClient, restoreSignIn, signInWithGoogle, signOut } from './src/auth';
 
 const C = { bg: '#101113', panel: '#191a1e', line: '#2a2b30', text: '#f4f2ed', muted: '#929297', accent: '#d9fb78', pink: '#f39ba8' };
 declare function require(path: string): number;
@@ -41,12 +43,54 @@ function Artwork({ movie, style }: { movie: Movie; style?: React.ComponentProps<
   </View>;
 }
 
-export default function App() { return <SafeAreaProvider><Frame /></SafeAreaProvider>; }
+export default function App() { return <SafeAreaProvider><AuthGate /></SafeAreaProvider>; }
 
-function Frame() {
+function AuthGate() {
+  const [session, setSession] = useState<Session | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    let active = true;
+    let cleanup: (() => void) | undefined;
+    try {
+      const auth = authClient();
+      const subscription = auth.onAuthStateChange((_event, next) => { if (active) setSession(next); });
+      const onAppState = (status: string) => {
+        if (status === 'active') void auth.startAutoRefresh();
+        else void auth.stopAutoRefresh();
+      };
+      const listener = Platform.OS === 'web' ? undefined : AppState.addEventListener('change', onAppState);
+      if (listener) onAppState(AppState.currentState);
+      cleanup = () => { subscription.data.subscription.unsubscribe(); listener?.remove(); };
+      void restoreSignIn().catch(e => { if (active) setError(e.message); })
+        .finally(() => { if (active) setLoading(false); });
+    } catch (e) { setError((e as Error).message); setLoading(false); }
+    return () => { active = false; cleanup?.(); };
+  }, []);
+  const login = async () => {
+    setError(''); setBusy(true);
+    try { await signInWithGoogle(); } catch (e) { setError((e as Error).message); }
+    finally { setBusy(false); }
+  };
+  if (!loading && session) return <Frame key={session.user.id} email={session.user.email} />;
+  return <SafeAreaView style={s.root}><View style={[s.center, { padding: 24 }]}>
+    <View style={s.brandMark}><Icon name="aperture" color={C.bg} size={25} /></View>
+    <Text style={s.brandText}>frame<Text style={{ color: C.accent }}>.</Text></Text>
+    {loading ? <ActivityIndicator accessibilityLabel="Checking sign-in" color={C.accent} /> : <>
+      <Text style={s.sectionTitle}>Sign in to Frame</Text>
+      <Text style={[s.muted, { textAlign: 'center', maxWidth: 380 }]}>Everyone with access shares the same watchlist, preferences and undo history.</Text>
+      {!!error && <Text accessibilityRole="alert" style={[s.smallMuted, { color: C.pink, textAlign: 'center' }]}>{error}</Text>}
+      <Button primary label="Continue with Google" onPress={() => void login()} disabled={busy} />
+    </>}
+  </View></SafeAreaView>;
+}
+
+function Frame({ email }: { email?: string }) {
   const { width, height } = useWindowDimensions();
   const desktop = width >= 1050;
   const [tab, setTab] = useState<Tab>('discover');
+  const [accessStatus, setAccessStatus] = useState<number>();
   const [state, setState] = useState<State | null>(null);
   const [recommendations, setRecommendations] = useState<Movie[]>([]);
   const [query, setQuery] = useState('');
@@ -68,23 +112,30 @@ function Frame() {
   const likes = state?.votes.filter(v => v.action === 'like') ?? [];
   const watched = state?.votes.filter(v => v.action === 'watched') ?? [];
 
+  const showError = useCallback((e: unknown) => {
+    setError((e as Error).message);
+    if (e instanceof AccessError) {
+      setAccessStatus(e.status); setState(null); setRecommendations([]);
+      setDetails(null); setFilters(false); setSearchDeck(null);
+    }
+  }, []);
   const refresh = useCallback(async (bringBack?: number) => {
     const [nextState, nextMovies] = await Promise.all([api.state(), api.recommendations()]);
     if (bringBack) nextMovies.sort((a, b) => a.id === bringBack ? -1 : b.id === bringBack ? 1 : 0);
     setState(nextState); setRecommendations(nextMovies);
   }, []);
   const boot = useCallback(async () => {
-    setLoading(true); setError('');
-    try { await api.init(); await refresh(); } catch (e) { setError((e as Error).message); }
+    setLoading(true); setError(''); setAccessStatus(undefined);
+    try { await refresh(); } catch (e) { showError(e); }
     finally { setLoading(false); }
-  }, [refresh]);
+  }, [refresh, showError]);
   useEffect(() => { void boot(); }, [boot]);
   useEffect(() => { if (toast) { const timer = setTimeout(() => setToast(''), 3300); return () => clearTimeout(timer); } }, [toast]);
 
   const perform = async (task: () => Promise<void>) => {
     if (lock.current) return;
     lock.current = true; setBusy(true); setError('');
-    try { await task(); } catch (e) { setError((e as Error).message); }
+    try { await task(); } catch (e) { showError(e); }
     finally { lock.current = false; setBusy(false); position.setValue({ x: 0, y: 0 }); }
   };
   const findFilms = () => {
@@ -96,6 +147,7 @@ function Frame() {
         const result = await api.searchMovies(submitted);
         setSearchDeck({ query: submitted, result });
       } catch (e) {
+        if (e instanceof AccessError) throw e;
         setSearchDeck({ query: submitted, error: (e as Error).message });
       }
     });
@@ -144,11 +196,11 @@ function Frame() {
       <View style={s.brand}><View style={s.brandMark}><Icon name="aperture" color={C.bg} size={25} /></View><Text style={s.brandText}>frame<Text style={{ color: C.accent }}>.</Text></Text></View>
       <Text style={s.navCaption}>YOUR LITTLE CINEMA</Text>{nav()}
       <View style={s.comingNext}><View style={s.row}><Icon name="users" size={19} color={C.accent} /><Text style={s.comingLabel}>Better together</Text></View><Text style={s.comingText}>Find the film you both want to watch.</Text><View style={s.soon}><Text style={s.soonText}>SHARED MATCHING · COMING NEXT</Text></View></View>
-      <View style={{ flex: 1 }} /><View style={s.profile}><View style={s.avatar}><Icon name="user" color={C.accent} size={19} /></View><View><Text style={s.profileName}>Your movie era</Text><Text style={s.smallMuted}>Solo profile · this device</Text></View><View style={s.onlineDot} /></View>
+      <View style={{ flex: 1 }} /><View style={s.profile}><View style={s.avatar}><Icon name="user" color={C.accent} size={19} /></View><View style={{ flex: 1 }}><Text numberOfLines={1} style={s.profileName}>{email ?? 'Google account'}</Text><Text style={s.smallMuted}>Shared movie profile</Text></View></View>
     </View>}
     <View style={s.main}>
-      <View style={[s.topbar, !desktop && { paddingHorizontal: 20 }]}>{desktop ? <View style={s.row}><Text style={s.topbarTitle}>{tab === 'discover' ? 'Discover' : tab === 'watchlist' ? 'Watchlist' : 'Your taste'}</Text><Text style={s.topbarSlash}>/</Text><Text style={s.smallMuted}>A little less searching. A lot more watching.</Text></View> : <View style={s.row}><Icon name="aperture" color={C.accent} size={27} /><Text style={[s.brandText, { fontSize: 26 }]}>frame.</Text></View>}<View style={s.soloPill}><View style={s.onlineDot} /><Text style={s.soloText}>Solo mode</Text></View></View>
-      {loading ? <View style={s.center}><ActivityIndicator color={C.accent} size="large" /><Text style={s.muted}>Setting the scene…</Text></View> : !state ? <View style={s.center}><Icon name="wifi-off" size={36} /><Text style={s.sectionTitle}>Couldn't load your cinema</Text><Text style={[s.muted, { maxWidth: 400, textAlign: 'center' }]}>{error}</Text><Button label="Try again" primary onPress={() => void boot()} /></View> : <>
+      <View style={[s.topbar, !desktop && { paddingHorizontal: 20 }]}>{desktop ? <View style={s.row}><Text style={s.topbarTitle}>{tab === 'discover' ? 'Discover' : tab === 'watchlist' ? 'Watchlist' : 'Your taste'}</Text><Text style={s.topbarSlash}>/</Text><Text style={s.smallMuted}>A little less searching. A lot more watching.</Text></View> : <View style={s.row}><Icon name="aperture" color={C.accent} size={27} /><Text style={[s.brandText, { fontSize: 26 }]}>frame.</Text></View>}<Button small label="Sign out" icon="log-out" disabled={busy} onPress={() => void perform(signOut)} /></View>
+      {loading ? <View style={s.center}><ActivityIndicator color={C.accent} size="large" /><Text style={s.muted}>Setting the scene…</Text></View> : !state ? <View style={s.center}><Icon name={accessStatus ? "lock" : "wifi-off"} size={36} /><Text style={s.sectionTitle}>{accessStatus === 403 ? "Access pending" : accessStatus === 401 ? "Sign in again" : "Couldn't load your cinema"}</Text><Text style={[s.muted, { maxWidth: 400, textAlign: 'center' }]}>{error}</Text><Button label="Try again" primary onPress={() => void boot()} /></View> : <>
         {!!error && <View accessibilityRole="alert" style={s.errorBanner}><Icon name="alert-circle" color={C.pink} /><Text style={[s.smallMuted, { flex: 1, color: C.pink }]}>{error}</Text><Pressable accessibilityLabel="Dismiss error" onPress={() => setError('')}><Icon name="x" /></Pressable></View>}
         <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={[s.content, !desktop && { padding: 20 }]}>
           {tab === 'discover' && <>
@@ -213,7 +265,7 @@ function Frame() {
             <View style={s.pageHeading}><View style={{ flex: 1, minWidth: 220 }}><Text style={s.eyebrow}>UNIQUELY YOURS</Text><Text style={s.heading}>Your kind of cinema<Text style={{ color: C.accent }}>.</Text></Text><Text style={s.muted}>A few little preferences. Better movie nights.</Text></View></View>
             <View style={s.statsRow}>{[{ label: 'On your watchlist', value: likes.length, icon: 'heart' }, { label: 'Already watched', value: watched.length, icon: 'check-circle' }, { label: 'Films discovered', value: state.votes.length, icon: 'compass' }].map(stat => <View key={stat.label} style={s.stat}><Icon name={stat.icon as IconName} color={C.accent} /><Text style={s.statValue}>{stat.value}</Text><Text style={s.smallMuted}>{stat.label}</Text></View>)}</View>
             <View style={s.preferencesPanel}><PreferenceForm preferences={state.preferences} genres={state.genres} busy={busy} onSave={savePreferences} /></View>
-            <View style={s.deviceNote}><Icon name="smartphone" size={22} /><View style={{ flex: 1 }}><Text style={s.panelTitle}>Your own little cinema</Text><Text style={s.panelDescription}>Your picks are saved for this device. Account sync and shared movie nights are coming in a future version.</Text></View></View>
+            <View style={s.deviceNote}><Icon name="smartphone" size={22} /><View style={{ flex: 1 }}><Text style={s.panelTitle}>Shared movie profile</Text><Text style={s.panelDescription}>Everyone with access can change this watchlist, adjust preferences and undo the last choice.</Text></View></View>
             <Button label="Revisit passed films" icon="rotate-ccw" disabled={busy || !state.votes.some(v => v.action === 'pass')} onPress={() => void perform(async () => { await api.resetPasses(); await refresh(); setToast('Passed films are back in Discover.'); })} />
           </>}
           <View style={s.footer}><View style={s.row}><Icon name="aperture" size={14} color={C.muted} /><Text style={s.footerText}>A little movie magic, every day.</Text></View><Pressable accessibilityRole="link" onPress={() => void Linking.openURL('https://www.themoviedb.org')}><Text style={s.footerText}>Movie data and artwork by TMDB ↗</Text></Pressable></View>

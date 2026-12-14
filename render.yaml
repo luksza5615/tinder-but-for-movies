@@ -11,6 +11,12 @@ services:
         value: "3.11.14"
       - key: NODE_VERSION
         value: "24.24.0"
+      - key: EXPO_PUBLIC_SUPABASE_URL
+        sync: false
+      - key: EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY
+        sync: false
+      - key: DATABASE_URL
+        sync: false
       - key: OPENROUTER_API_KEY
         sync: false
       - key: TMDB_API_KEY

@@ -1,5 +1,5 @@
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Platform } from 'react-native';
+import { authClient } from './auth';
 
 declare const process: { env: { EXPO_PUBLIC_API_URL?: string } };
 
@@ -16,21 +16,32 @@ export type State = {
   votes: { movie: Movie; action: Action }[]; can_undo: boolean;
 };
 
-const base = process.env.EXPO_PUBLIC_API_URL ?? (Platform.OS === 'web' && typeof window !== 'undefined' ? (window.location.port === '8081' ? 'http://localhost:8000' : window.location.origin) : 'http://localhost:8000');
-let token: string | null = null;
-let initializing: Promise<void> | null = null;
+const base = process.env.EXPO_PUBLIC_API_URL?.trim().replace(/\/+$/, '') || (Platform.OS === 'web' && typeof window !== 'undefined' ? (window.location.port === '8081' ? 'http://localhost:8000' : window.location.origin) : 'http://localhost:8000');
 
-async function request<T>(path: string, method = 'GET', body?: unknown, timeout = 12000): Promise<T> {
+export class AccessError extends Error {
+  constructor(readonly status: number, message: string) { super(message); }
+}
+
+async function request<T>(path: string, method = 'GET', body?: unknown, timeout = 75000): Promise<T> {
+  const endpoint = new URL(base);
+  if (endpoint.protocol !== 'https:' && !(endpoint.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(endpoint.hostname))) {
+    throw new Error('Use an HTTPS API address or localhost to sign in securely.');
+  }
+  const { data, error: sessionError } = await authClient().getSession();
+  if (sessionError) throw sessionError;
+  if (!data.session) throw new AccessError(401, 'Please sign in with Google.');
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(), timeout);
   try {
     const response = await fetch(`${base}${path}`, {
-      method, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      method, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${data.session.access_token}` },
       body: body === undefined ? undefined : JSON.stringify(body), signal: abort.signal,
     });
     if (!response.ok) {
       const error = await response.json().catch(() => null);
-      throw new Error(typeof error?.detail === 'string' ? error.detail : `Something went wrong (${response.status}). Please try again.`);
+      const message = typeof error?.detail === 'string' ? error.detail : `Something went wrong (${response.status}). Please try again.`;
+      if (response.status === 401 || response.status === 403) throw new AccessError(response.status, message);
+      throw new Error(message);
     }
     return await response.json() as T;
   } catch (error) {
@@ -42,17 +53,6 @@ async function request<T>(path: string, method = 'GET', body?: unknown, timeout 
 }
 
 export const api = {
-  async init() {
-    if (!initializing) initializing = (async () => {
-      token = await AsyncStorage.getItem('frame.device-token');
-      if (!token) {
-        const result = await request<{ token: string }>('/api/profiles', 'POST');
-        token = result.token;
-        await AsyncStorage.setItem('frame.device-token', token);
-      }
-    })().catch(error => { initializing = null; throw error; });
-    return initializing;
-  },
   state: () => request<State>('/api/state'),
   recommendations: () => request<Movie[]>('/api/recommendations'),
   searchMovies: (query: string) => request<MovieSearch>('/api/movies/search', 'POST', { query }, 60000),

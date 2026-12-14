@@ -1,13 +1,11 @@
-"""Frame's local-first API. Anonymous bearer tokens isolate device profiles."""
+"""Frame's movie API. Approved accounts use one shared movie profile."""
 from contextlib import asynccontextmanager
-import hashlib
 import json
 import os
 from pathlib import Path
-import secrets
 from typing import Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
@@ -16,6 +14,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
+from backend.auth import require_member
 from backend.movie_search import SearchError, search_movies, verify_screenward
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -84,14 +83,31 @@ def get_db():
         yield db
 
 
-def get_profile(authorization: str = Header(default=""), db: Session = Depends(get_db)):
-    if not authorization.startswith("Bearer "):
-        raise HTTPException(401, "A device profile is required.")
-    digest = hashlib.sha256(authorization[7:].encode()).hexdigest()
-    profile = db.scalar(select(Profile).where(Profile.token_hash == digest))
+# Outside the SHA-256 namespace used by legacy device profiles.
+DEFAULT_PROFILE = "default"
+
+
+def default_profile_insert(db: Session):
+    insert = sqlite_insert if db.get_bind().dialect.name == "sqlite" else pg_insert
+    return insert(Profile).values(token_hash=DEFAULT_PROFILE)
+
+
+def get_default_profile(_member: str = Depends(require_member), db: Session = Depends(get_db)):
+    query = select(Profile).where(Profile.token_hash == DEFAULT_PROFILE)
+    profile = db.scalar(query)
     if profile is None:
-        raise HTTPException(401, "Your profile could not be found.")
+        db.execute(default_profile_insert(db).on_conflict_do_nothing(index_elements=["token_hash"]))
+        db.commit()
+        profile = db.scalars(query).one()
     return profile
+
+
+def lock_default_profile(_member: str = Depends(require_member), db: Session = Depends(get_db)):
+    # Acquire the shared row for the whole mutation, including its undo event.
+    # Starting with a write also serializes writers in SQLite.
+    statement = default_profile_insert(db).on_conflict_do_update(
+        index_elements=["token_hash"], set_={"token_hash": DEFAULT_PROFILE})
+    return db.scalars(statement.returning(Profile)).one()
 
 
 class Preferences(BaseModel):
@@ -124,17 +140,8 @@ def health():
     return {"status": "ok", "catalogue_size": len(MOVIES)}
 
 
-@app.post("/api/profiles", status_code=201)
-def create_profile(db: Session = Depends(get_db)):
-    token = secrets.token_urlsafe(32)
-    profile = Profile(token_hash=hashlib.sha256(token.encode()).hexdigest())
-    db.add(profile)
-    db.commit()
-    return {"token": token}
-
-
 @app.get("/api/state")
-def state(profile: Profile = Depends(get_profile), db: Session = Depends(get_db)):
+def state(profile: Profile = Depends(get_default_profile), db: Session = Depends(get_db)):
     votes = db.scalars(select(Vote).where(Vote.profile_id == profile.id).order_by(Vote.id.desc())).all()
     cards = voted_movies(db, votes)
     return {"preferences": profile.preferences, "genres": GENRES, "catalogue_size": len(MOVIES),
@@ -143,7 +150,7 @@ def state(profile: Profile = Depends(get_profile), db: Session = Depends(get_db)
 
 
 @app.put("/api/preferences")
-def preferences(value: Preferences, profile: Profile = Depends(get_profile), db: Session = Depends(get_db)):
+def preferences(value: Preferences, profile: Profile = Depends(lock_default_profile), db: Session = Depends(get_db)):
     if any(g not in GENRES for g in value.genres):
         raise HTTPException(422, "Unknown genre.")
     profile.preferences = value.model_dump()
@@ -152,7 +159,7 @@ def preferences(value: Preferences, profile: Profile = Depends(get_profile), db:
 
 
 @app.get("/api/recommendations")
-def recommendations(profile: Profile = Depends(get_profile), db: Session = Depends(get_db)):
+def recommendations(profile: Profile = Depends(get_default_profile), db: Session = Depends(get_db)):
     votes = db.scalars(select(Vote).where(Vote.profile_id == profile.id)).all()
     cards = voted_movies(db, votes)
     seen = {v.movie_id for v in votes}
@@ -179,7 +186,7 @@ def recommendations(profile: Profile = Depends(get_profile), db: Session = Depen
 
 
 @app.post("/api/movies/search")
-async def movie_search(value: MovieQuery, profile: Profile = Depends(get_profile), db: Session = Depends(get_db)):
+async def movie_search(value: MovieQuery, _member: str = Depends(require_member), db: Session = Depends(get_db)):
     try:
         result = await search_movies(value.query)
     except SearchError as exc:
@@ -194,7 +201,7 @@ async def movie_search(value: MovieQuery, profile: Profile = Depends(get_profile
 
 
 @app.post("/api/votes")
-def vote(value: VoteInput, profile: Profile = Depends(get_profile), db: Session = Depends(get_db)):
+def vote(value: VoteInput, profile: Profile = Depends(lock_default_profile), db: Session = Depends(get_db)):
     if value.movie_id not in MOVIE_MAP and db.get(DiscoveredMovie, value.movie_id) is None:
         raise HTTPException(404, "Movie not found.")
     current = db.scalar(select(Vote).where(Vote.profile_id == profile.id, Vote.movie_id == value.movie_id))
@@ -210,7 +217,7 @@ def vote(value: VoteInput, profile: Profile = Depends(get_profile), db: Session 
 
 
 @app.post("/api/undo")
-def undo(profile: Profile = Depends(get_profile), db: Session = Depends(get_db)):
+def undo(profile: Profile = Depends(lock_default_profile), db: Session = Depends(get_db)):
     event = db.scalar(select(Event).where(Event.profile_id == profile.id).order_by(Event.id.desc()).limit(1))
     if event is None:
         raise HTTPException(409, "Nothing to undo yet.")
@@ -226,7 +233,7 @@ def undo(profile: Profile = Depends(get_profile), db: Session = Depends(get_db))
 
 
 @app.delete("/api/history/passes")
-def reset_passes(profile: Profile = Depends(get_profile), db: Session = Depends(get_db)):
+def reset_passes(profile: Profile = Depends(lock_default_profile), db: Session = Depends(get_db)):
     for value in db.scalars(select(Vote).where(Vote.profile_id == profile.id, Vote.action == "pass")).all():
         db.delete(value)
     # Reset invalidates the undo chain. Likes and watched movies stay intact.
