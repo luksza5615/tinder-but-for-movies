@@ -13,3 +13,4 @@ pytest-cache-files-*/
 *.log
 .cache/
 /vendor/screenward/
+/exports/

@@ -176,8 +176,7 @@ function Frame({ userId, email }: { userId: string; email?: string }) {
   const detailEntry = tab === 'watchlist' && details
     ? lists[listFilter.category].all.find(entry => entry.movie.id === details.id) : undefined;
   const refresh = useCallback(async (bringBack?: number) => {
-    const [nextState, nextMovies] = await Promise.all([api.state(), api.recommendations()]);
-    if (bringBack) nextMovies.sort((a, b) => a.id === bringBack ? -1 : b.id === bringBack ? 1 : 0);
+    const [nextState, nextMovies] = await Promise.all([api.state(), api.recommendations(bringBack)]);
     setState(nextState); setRecommendations(nextMovies);
   }, [api]);
   const boot = useCallback(async () => {
@@ -212,10 +211,26 @@ function Frame({ userId, email }: { userId: string; email?: string }) {
   const vote = (action: Action, target = movie) => {
     if (!target) return;
     void perform(async () => {
-      await api.vote(target, action);
+      try {
+        await api.vote(target, action);
+      } catch (e) {
+        // A lost response can mean the server committed the vote.
+        if (!(e instanceof AccessError)) await refresh();
+        throw e;
+      }
       if (!details && tab === 'discover') await new Promise<void>(resolve => Animated.timing(position, { toValue: { x: action === 'pass' ? -500 : action === 'like' ? 500 : 0, y: action === 'watched' ? -80 : 25 }, duration: 180, useNativeDriver: true }).start(() => resolve()));
-      await refresh();
       setDetails(null);
+      if (tab === 'discover' && !searchDeck) {
+        // Only the new deck is needed on each swipe. Reconcile history on opening Watchlist.
+        setState(current => current && ({
+          ...current, can_undo: true,
+          votes: [{ movie: target, action }, ...current.votes.filter(v => v.movie.id !== target.id)],
+        }));
+        setRecommendations(current => current.filter(m => m.id !== target.id));
+        setRecommendations(await api.recommendations());
+      } else {
+        await refresh();
+      }
       setToast(action === 'like' ? `${target.title} added to your watchlist` : action === 'watched' ? `${target.title} marked as watched`
         : tab === 'watchlist' ? `${target.title} added to Passed` : 'Passed. The next great film is waiting.');
     });
@@ -247,7 +262,10 @@ function Frame({ userId, email }: { userId: string; email?: string }) {
 
   const savePreferences = (preferences: Preferences) => void perform(async () => { await api.preferences(preferences); await refresh(); setFilters(false); setToast('Your picks, a little more you.'); });
   const nav = (compact = false) => <View style={compact ? s.mobileNav : s.nav}>
-    {([{ id: 'discover', label: 'Discover', icon: 'compass' }, { id: 'watchlist', label: 'Watchlist', icon: 'bookmark' }, { id: 'taste', label: 'Taste', icon: 'sliders' }] as const).map(item => <Pressable key={item.id} accessibilityRole="tab" accessibilityState={{ selected: tab === item.id }} onPress={() => setTab(item.id)} style={[compact ? s.mobileNavItem : s.navItem, tab === item.id && (compact ? {} : s.navSelected)]}>
+    {([{ id: 'discover', label: 'Discover', icon: 'compass' }, { id: 'watchlist', label: 'Watchlist', icon: 'bookmark' }, { id: 'taste', label: 'Taste', icon: 'sliders' }] as const).map(item => <Pressable key={item.id} accessibilityRole="tab" accessibilityState={{ selected: tab === item.id }} onPress={() => {
+      if (item.id === 'watchlist' && tab !== 'watchlist' && state) void perform(refresh);
+      setTab(item.id);
+    }} style={[compact ? s.mobileNavItem : s.navItem, tab === item.id && (compact ? {} : s.navSelected)]}>
       <Icon name={item.icon} size={compact ? 22 : 19} color={tab === item.id ? C.accent : C.muted} /><Text style={[compact ? s.mobileNavLabel : s.navLabel, tab === item.id && { color: C.accent }]}>{item.label}</Text>
       {!compact && item.id === 'watchlist' && <View style={s.count} accessibilityLabel={`${savedCount} saved by you`}>
         <Icon name="user" size={11} /><Text style={s.countText}>{savedCount}</Text>
@@ -293,7 +311,7 @@ function Frame({ userId, email }: { userId: string; email?: string }) {
         </Modal>
       </View>}
       {loading ? <View style={s.center}><ActivityIndicator color={C.accent} size="large" /><Text style={s.muted}>Setting the scene…</Text></View> : !state ? <View style={s.center}><Icon name={accessStatus ? "lock" : "wifi-off"} size={36} /><Text style={s.sectionTitle}>{accessStatus === 403 ? "Access pending" : accessStatus === 401 ? "Sign in again" : "Couldn't load your cinema"}</Text><Text style={[s.muted, { maxWidth: 400, textAlign: 'center' }]}>{error}</Text><Button label="Try again" primary onPress={() => void boot()} /></View> : <>
-        {!!error && <View accessibilityRole="alert" style={s.errorBanner}><Icon name="alert-circle" color={C.pink} /><Text style={[s.smallMuted, { flex: 1, color: C.pink }]}>{error}</Text><Pressable accessibilityLabel="Dismiss error" onPress={() => setError('')}><Icon name="x" /></Pressable></View>}
+        {!!error && <View accessibilityRole="alert" style={s.errorBanner}><Icon name="alert-circle" color={C.pink} /><Text style={[s.smallMuted, { flex: 1, color: C.pink }]}>{error}</Text><IconButton label="Reload films" icon="refresh-cw" disabled={busy} onPress={() => void perform(refresh)} /><Pressable accessibilityLabel="Dismiss error" onPress={() => setError('')}><Icon name="x" /></Pressable></View>}
         <ScrollView key={tab} keyboardShouldPersistTaps="handled" contentContainerStyle={[s.content, !desktop && { padding: 20 }]}>
           {tab === 'discover' && <>
             <Text style={headingStyle}>Find next movie<Text style={{ color: C.accent }}>.</Text></Text>
@@ -330,6 +348,13 @@ function Frame({ userId, email }: { userId: string; email?: string }) {
                       : searchDeck.error ? <><Icon name="alert-circle" size={30} color={C.pink} /><Text accessibilityRole="alert" style={s.emptySearchText}>{searchDeck.error}</Text></>
                       : <><Icon name="film" size={30} color={C.accent} /><Text style={s.sectionTitle}>{searchDeck.result?.movies.length ? 'All caught up.' : 'No films found.'}</Text>
                         <Text style={s.emptySearchText}>{searchDeck.result?.movies.length ? 'You’ve already rated these films.' : 'Try a different year, genre or rating.'}</Text></>}
+                  </View> : busy ? <View style={s.emptyDeck}>
+                    <ActivityIndicator accessibilityLabel="Loading films" color={C.accent} />
+                  </View> : !state.catalogue_size ? <View style={s.emptyDeck}>
+                    <View style={s.emptyIcon}><Icon name="film" size={35} color={C.accent} /></View>
+                    <Text style={s.sectionTitle}>No films in the catalogue yet.</Text>
+                    <Text style={s.emptySearchText}>Try a search or check back after the first import.</Text>
+                    <Button label="Refresh catalogue" icon="refresh-cw" onPress={() => void perform(refresh)} />
                   </View> : <View style={s.emptyDeck}>
                     <View style={s.emptyIcon}><Icon name="check" size={35} color={C.accent} /></View>
                     <Text style={s.sectionTitle}>That's a wrap.</Text>
@@ -356,6 +381,11 @@ function Frame({ userId, email }: { userId: string; email?: string }) {
             <Text style={headingStyle}>Your kind of cinema<Text style={{ color: C.accent }}>.</Text></Text>
             <View style={s.preferencesPanel}>
               <PreferenceForm screen="taste" preferences={state.preferences} genres={state.genres} busy={busy} onSave={savePreferences} />
+            </View>
+            <View style={{ marginTop: 32, gap: 12, maxWidth: 450 }}>
+              <Text style={s.panelTitle}>About Frame</Text>
+              <Image source={require('./assets/tmdb.png')} accessibilityLabel="TMDB" resizeMode="contain" style={{ width: 108, height: 14 }} />
+              <Text style={s.smallMuted}>This product uses the TMDB API but is not endorsed or certified by TMDB.</Text>
             </View>
           </>}
         </ScrollView>

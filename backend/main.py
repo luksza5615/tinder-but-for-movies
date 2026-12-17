@@ -1,73 +1,20 @@
 """Frame's movie API. Each approved Supabase account has its own profile."""
-from collections.abc import Collection
 from contextlib import asynccontextmanager
-import json
 import os
-from pathlib import Path
 from typing import Literal
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import JSON, ForeignKey, Integer, String, UniqueConstraint, create_engine, func, select
-from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
 
 from backend.auth import allowed_user_ids, require_member
+from backend.catalogue import catalogue_size, genre_names, movie_cards, recommend
+from backend.db import (ROOT, Base, CatalogueMovie, DiscoveredMovie, Event, Profile,
+                        SessionLocal, Vote, engine, insert_for)
 from backend.movie_search import SearchError, search_movies, verify_screenward
-
-ROOT = Path(__file__).resolve().parent.parent
-MOVIES = json.loads((Path(__file__).parent / "catalogue.json").read_text(encoding="utf-8"))
-MOVIE_MAP = {m["id"]: m for m in MOVIES}
-GENRES = sorted({g for m in MOVIES for g in m["genres"]})
-
-
-def database_engine(url: str):
-    if url.startswith("sqlite"):
-        return create_engine(url, connect_args={"check_same_thread": False})
-    if url.startswith(("postgres://", "postgresql://")):
-        url = "postgresql+psycopg://" + url.split("://", 1)[1]
-    return create_engine(url, pool_pre_ping=True)
-
-
-engine = database_engine(os.getenv("DATABASE_URL", f"sqlite:///{ROOT / 'frame.db'}"))
-SessionLocal = sessionmaker(engine, expire_on_commit=False)
-
-
-class Base(DeclarativeBase):
-    pass
-
-
-class DiscoveredMovie(Base):
-    __tablename__ = "discovered_movies"
-    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
-    card: Mapped[dict] = mapped_column(JSON)
-
-
-class Profile(Base):
-    __tablename__ = "profiles"
-    id: Mapped[int] = mapped_column(primary_key=True)
-    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
-    preferences: Mapped[dict] = mapped_column(JSON, default=lambda: {"genres": [], "min_rating": 0, "max_runtime": 240})
-
-
-class Vote(Base):
-    __tablename__ = "votes"
-    __table_args__ = (UniqueConstraint("profile_id", "movie_id"),)
-    id: Mapped[int] = mapped_column(primary_key=True)
-    profile_id: Mapped[int] = mapped_column(ForeignKey("profiles.id"), index=True)
-    movie_id: Mapped[int] = mapped_column(Integer)
-    action: Mapped[str] = mapped_column(String(12))
-
-
-class Event(Base):
-    __tablename__ = "vote_events"
-    id: Mapped[int] = mapped_column(primary_key=True)
-    profile_id: Mapped[int] = mapped_column(ForeignKey("profiles.id"), index=True)
-    movie_id: Mapped[int] = mapped_column(Integer)
-    previous_action: Mapped[str | None] = mapped_column(String(12), nullable=True)
 
 
 Base.metadata.create_all(engine)
@@ -79,7 +26,7 @@ async def lifespan(app: FastAPI):
         try:
             await verify_screenward()
         except SearchError:
-            # The probe logs the cause. The curated catalogue can still serve requests.
+            # The probe logs the cause. The database catalogue can still serve requests.
             pass
     yield
 
@@ -99,8 +46,7 @@ def profile_key(member: str = Depends(require_member)) -> str:
 
 
 def profile_insert(db: Session, key: str):
-    insert = sqlite_insert if db.get_bind().dialect.name == "sqlite" else pg_insert
-    return insert(Profile).values(token_hash=key)
+    return insert_for(db, Profile).values(token_hash=key)
 
 
 def get_profile(key: str = Depends(profile_key), db: Session = Depends(get_db)):
@@ -142,26 +88,26 @@ class MovieQuery(BaseModel):
     query: str = Field(min_length=1, max_length=500)
 
 
-def movie_cards(db: Session, ids: Collection[int]) -> dict[int, dict]:
-    cards = {i: MOVIE_MAP[i] for i in ids if i in MOVIE_MAP}
-    if ids:
-        rows = db.execute(select(DiscoveredMovie.id, DiscoveredMovie.card).where(DiscoveredMovie.id.in_(ids)))
-        cards.update((movie_id, card) for movie_id, card in rows)
-    return cards
-
-
 @app.get("/api/health")
-def health():
-    return {"status": "ok", "catalogue_size": len(MOVIES)}
+def health(db: Session = Depends(get_db)):
+    return {"status": "ok", "catalogue_size": catalogue_size(db)}
+
+
+def latest_event(profile_id: int):
+    # Old votes without any stored card are invisible and must not consume Undo.
+    catalogue = select(CatalogueMovie.id).where(CatalogueMovie.id == Event.movie_id)
+    searched = select(DiscoveredMovie.id).where(DiscoveredMovie.id == Event.movie_id)
+    return (select(Event).where(Event.profile_id == profile_id, catalogue.exists() | searched.exists())
+            .order_by(Event.id.desc()).limit(1))
 
 
 @app.get("/api/state")
 def state(profile: Profile = Depends(get_profile), db: Session = Depends(get_db)):
     votes = db.scalars(select(Vote).where(Vote.profile_id == profile.id).order_by(Vote.id.desc())).all()
     cards = movie_cards(db, {v.movie_id for v in votes})
-    return {"preferences": profile.preferences, "genres": GENRES, "catalogue_size": len(MOVIES),
-            "votes": [{"movie": cards[v.movie_id], "action": v.action} for v in votes],
-            "can_undo": db.scalar(select(Event.id).where(Event.profile_id == profile.id).limit(1)) is not None}
+    return {"preferences": profile.preferences, "genres": genre_names(db), "catalogue_size": catalogue_size(db),
+            "votes": [{"movie": cards[v.movie_id], "action": v.action} for v in votes if v.movie_id in cards],
+            "can_undo": db.scalar(latest_event(profile.id)) is not None}
 
 
 def other_member_films(member: str, db: Session, actions: tuple[str, ...]) -> dict[str, list[dict]]:
@@ -177,7 +123,8 @@ def other_member_films(member: str, db: Session, actions: tuple[str, ...]) -> di
     ).all()
     cards = movie_cards(db, {movie_id for _, movie_id in rows})
     for action, movie_id in rows:
-        result[action].append(cards[movie_id])
+        if movie_id in cards:
+            result[action].append(cards[movie_id])
     return result
 
 
@@ -193,7 +140,7 @@ def other_activity(member: str = Depends(require_member), db: Session = Depends(
 
 @app.put("/api/preferences")
 def preferences(value: Preferences, profile: Profile = Depends(lock_profile), db: Session = Depends(get_db)):
-    if any(g not in GENRES for g in value.genres):
+    if set(value.genres).difference(genre_names(db)):
         raise HTTPException(422, "Unknown genre.")
     profile.preferences = value.model_dump()
     db.commit()
@@ -201,30 +148,9 @@ def preferences(value: Preferences, profile: Profile = Depends(lock_profile), db
 
 
 @app.get("/api/recommendations")
-def recommendations(profile: Profile = Depends(get_profile), db: Session = Depends(get_db)):
-    votes = db.scalars(select(Vote).where(Vote.profile_id == profile.id)).all()
-    seen = {v.movie_id for v in votes}
-    cards = movie_cards(db, seen)
-    affinity: dict[str, float] = {}
-    for vote in votes:
-        for genre in cards[vote.movie_id]["genres"]:
-            if genre == "Science Fiction":
-                genre = "Sci-Fi"
-            affinity[genre] = affinity.get(genre, 0) + {"like": 1, "pass": -0.3, "watched": 0}[vote.action]
-    prefs = profile.preferences
-    candidates = [m for m in MOVIES if m["id"] not in seen and m["rating"] >= prefs["min_rating"] and m["runtime"] <= prefs["max_runtime"] and (not prefs["genres"] or set(m["genres"]) & set(prefs["genres"]))]
-    def score(movie):
-        # Keep the editorial order for cold start, adapt ordering once taste signals exist.
-        return sum(affinity.get(g, 0) for g in movie["genres"]) * 0.8 + movie["rating"] * 0.05
-    if affinity:
-        candidates.sort(key=score, reverse=True)
-    result = []
-    for m in candidates:
-        favourite = next((g for g in m["genres"] if affinity.get(g, 0) > 0), None)
-        selected = next((g for g in m["genres"] if g in prefs["genres"]), None)
-        reason = f"More {favourite.lower()} to fall for" if favourite else f"For your love of {selected.lower()}" if selected else "A little movie magic, picked for you"
-        result.append({**m, "reason": reason})
-    return result
+def recommendations(limit: int = Query(20, ge=1, le=50), prefer_id: int | None = Query(None, gt=0),
+                    profile: Profile = Depends(get_profile), db: Session = Depends(get_db)):
+    return recommend(db, profile, limit, prefer_id)
 
 
 @app.post("/api/movies/search")
@@ -234,9 +160,8 @@ async def movie_search(value: MovieQuery, _member: str = Depends(require_member)
     except SearchError as exc:
         raise HTTPException(exc.status, str(exc)) from exc
     if result["movies"]:
-        insert = sqlite_insert if db.get_bind().dialect.name == "sqlite" else pg_insert
         rows = [{"id": film["id"], "card": film} for film in sorted(result["movies"], key=lambda m: m["id"])]
-        statement = insert(DiscoveredMovie).values(rows)
+        statement = insert_for(db, DiscoveredMovie).values(rows)
         db.execute(statement.on_conflict_do_update(index_elements=["id"], set_={"card": statement.excluded.card}))
         db.commit()
     return result
@@ -244,7 +169,7 @@ async def movie_search(value: MovieQuery, _member: str = Depends(require_member)
 
 @app.post("/api/votes")
 def vote(value: VoteInput, profile: Profile = Depends(lock_profile), db: Session = Depends(get_db)):
-    if value.movie_id not in MOVIE_MAP and db.get(DiscoveredMovie, value.movie_id) is None:
+    if db.get(CatalogueMovie, value.movie_id) is None and db.get(DiscoveredMovie, value.movie_id) is None:
         raise HTTPException(404, "Movie not found.")
     current = db.scalar(select(Vote).where(Vote.profile_id == profile.id, Vote.movie_id == value.movie_id))
     if current and current.action == value.action:
@@ -271,7 +196,7 @@ def remove_from_watchlist(movie_id: int, profile: Profile = Depends(lock_profile
 
 @app.post("/api/undo")
 def undo(profile: Profile = Depends(lock_profile), db: Session = Depends(get_db)):
-    event = db.scalar(select(Event).where(Event.profile_id == profile.id).order_by(Event.id.desc()).limit(1))
+    event = db.scalar(latest_event(profile.id))
     if event is None:
         raise HTTPException(409, "Nothing to undo yet.")
     current = db.scalar(select(Vote).where(Vote.profile_id == profile.id, Vote.movie_id == event.movie_id))

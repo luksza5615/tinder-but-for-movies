@@ -58,7 +58,8 @@ async function request<T>(userId: string, path: string, method = 'GET', body?: u
 export const apiForUser = (userId: string) => ({
   state: () => request<State>(userId, '/api/state'),
   otherWatchlists: () => request<WatchlistActivity>(userId, '/api/watchlist/activity'),
-  recommendations: () => request<Movie[]>(userId, '/api/recommendations'),
+  recommendations: (preferId?: number) => request<Movie[]>(userId,
+    `/api/recommendations?limit=20${preferId === undefined ? '' : `&prefer_id=${preferId}`}`),
   searchMovies: (query: string) => request<MovieSearch>(userId, '/api/movies/search', 'POST', { query }, 60000),
   vote: (movie: Movie, action: Action) => request(userId, '/api/votes', 'POST', { movie_id: movie.id, action }),
   removeFromWatchlist: (movieId: number) => request(userId, `/api/watchlist/${movieId}`, 'DELETE'),

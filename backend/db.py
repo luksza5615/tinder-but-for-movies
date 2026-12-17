@@ -1,0 +1,97 @@
+"""Shared database configuration and models for the API and catalogue importer."""
+from datetime import date, datetime
+import os
+from pathlib import Path
+
+from sqlalchemy import (JSON, DateTime, ForeignKey, Index, Integer, String, UniqueConstraint,
+                        create_engine)
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def database_engine(url: str):
+    if url.startswith("sqlite"):
+        return create_engine(url, connect_args={"check_same_thread": False})
+    if url.startswith(("postgres://", "postgresql://")):
+        url = "postgresql+psycopg://" + url.split("://", 1)[1]
+    return create_engine(url, pool_pre_ping=True)
+
+
+engine = database_engine(os.getenv("DATABASE_URL", f"sqlite:///{ROOT / 'frame.db'}"))
+SessionLocal = sessionmaker(engine, expire_on_commit=False)
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class DiscoveredMovie(Base):
+    __tablename__ = "discovered_movies"
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+    card: Mapped[dict] = mapped_column(JSON)
+
+
+class Profile(Base):
+    __tablename__ = "profiles"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    preferences: Mapped[dict] = mapped_column(JSON, default=lambda: {"genres": [], "min_rating": 0, "max_runtime": 240})
+
+
+class Vote(Base):
+    __tablename__ = "votes"
+    __table_args__ = (UniqueConstraint("profile_id", "movie_id"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    profile_id: Mapped[int] = mapped_column(ForeignKey("profiles.id"), index=True)
+    movie_id: Mapped[int] = mapped_column(Integer)
+    action: Mapped[str] = mapped_column(String(12))
+
+
+class Event(Base):
+    __tablename__ = "vote_events"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    profile_id: Mapped[int] = mapped_column(ForeignKey("profiles.id"), index=True)
+    movie_id: Mapped[int] = mapped_column(Integer)
+    previous_action: Mapped[str | None] = mapped_column(String(12), nullable=True)
+
+
+class CatalogueMovie(Base):
+    __tablename__ = "catalogue_movies"
+    __table_args__ = (Index("ix_catalogue_active_popularity", "active", "popularity", "id"),)
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+    title: Mapped[str]
+    release_date: Mapped[date | None]
+    rating: Mapped[float]
+    vote_count: Mapped[int]
+    popularity: Mapped[float]
+    runtime: Mapped[int | None]
+    overview: Mapped[str]
+    tagline: Mapped[str]
+    director: Mapped[str]
+    cast: Mapped[str]
+    poster_path: Mapped[str]
+    backdrop_path: Mapped[str]
+    active: Mapped[bool]
+    imported_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class Genre(Base):
+    __tablename__ = "genres"
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+    name: Mapped[str] = mapped_column(unique=True)
+
+
+class MovieGenre(Base):
+    __tablename__ = "catalogue_movie_genres"
+    __table_args__ = (Index("ix_genre_movie", "genre_id", "movie_id"),)
+    movie_id: Mapped[int] = mapped_column(ForeignKey("catalogue_movies.id"), primary_key=True)
+    genre_id: Mapped[int] = mapped_column(ForeignKey("genres.id"), primary_key=True)
+    position: Mapped[int]
+
+
+def insert_for(db: Session, model):
+    insert = sqlite_insert if db.get_bind().dialect.name == "sqlite" else pg_insert
+    return insert(model)

@@ -14,7 +14,7 @@ A movie-discovery app for a private group built with **TypeScript, React Native 
 - Movie detail sheets with synopsis, director, cast, and watchlist actions.
 - Responsive desktop layout and mobile bottom navigation.
 - Google sign-in through Supabase Auth. Each approved account controls its own movie choices.
-- A curated 24-film demo catalogue works without API keys. Movie artwork loads from TMDB, with a local visual fallback if unavailable.
+- Discover uses a database catalogue imported from TMDB. Movie artwork loads from the TMDB image CDN with a local fallback.
 
 ## Run locally
 
@@ -22,6 +22,7 @@ Requirements: Python 3.11+, uv, Node.js 22.12+ and pnpm 11. Configure Supabase a
 
 ```sh
 uv sync --dev
+uv run --env-file .env python -m scripts.import_catalogue --limit 1000
 pnpm install
 pnpm build:web
 uv run uvicorn backend.main:app --env-file .env --host 127.0.0.1 --port 8000
@@ -32,6 +33,25 @@ Open **http://localhost:8000**. FastAPI serves both the exported frontend and AP
 On Windows, `scripts/start.ps1` starts the built app. `scripts/start.ps1 -Build` also builds it. It detects the bundled Codex Node/pnpm runtime when those tools are not on PATH.
 
 For frontend development, run the API in one terminal and `pnpm web` in another. Expo web uses port 8081 and connects to the API on port 8000 by default.
+
+## Import the movie catalogue
+
+Set the TMDB **v3 API key** in `TMDB_API_KEY` and use the same `DATABASE_URL` as FastAPI. It defaults to local SQLite in `frame.db`. The importer creates the tables on first use. Run the import once per database, then repeat when you want fresh data. Starting the API and building Expo never trigger an import. An empty database shows an empty deck with a refresh button.
+
+```sh
+# Validate a sample without publishing or changing the checkpoint.
+uv run --env-file .env python -m scripts.import_catalogue --limit 20 --dry-run
+# Publish a full snapshot (the defaults).
+uv run --env-file .env python -m scripts.import_catalogue --limit 1000 --language en-US
+# Continue an interrupted import with its original parameters.
+uv run --env-file .env python -m scripts.import_catalogue --limit 1000 --language en-US --resume
+```
+
+[TMDB Discover](https://developer.themoviedb.org/reference/discover-movie) supplies popular films released by the import date. The importer excludes adult and video entries, deduplicates TMDB IDs, and requests [movie details with credits](https://developer.themoviedb.org/reference/movie-details) for each film. Use `--language pl-PL` for Polish metadata. Genre names stay in English for saved preferences. The import needs only TMDB credentials and database access.
+
+**Every successful import replaces the active selection.** A smaller limit also shrinks the deck. Retired cards stay available for existing votes. A failed download or transaction leaves the previous selection active. Run one import per checkout at a time. Progress is kept in `.cache/tmdb-import.json` until publication. Starting a new import without `--resume` replaces that checkpoint.
+
+Check `catalogue_size` at `GET /api/health`. It counts all active films, including films excluded by runtime filters or previously rated by the member. FastAPI returns up to 20 recommendations by default, with a maximum of 50 per request. Votes, preferences and undo affect the next query.
 
 ## Watchlist
 
@@ -51,7 +71,7 @@ All accounts in `SUPABASE_ALLOWED_USER_IDS` share their current choices, includi
 
 ## Natural-language movie search
 
-In **Discover**, type a request such as **„Zwróć mi polskie filmy z 2025 roku, z oceną powyżej 7/10”** and select **Search films**. The language model interprets the request. FastAPI calls Screenward over MCP and reads each movie resource for the card, poster and credits. You can swipe, save, mark as watched and undo just as in the curated deck. **Back to picks** returns to the curated recommendations.
+In **Discover**, type a request such as **„Zwróć mi polskie filmy z 2025 roku, z oceną powyżej 7/10”** and select **Search films**. The language model interprets the request. FastAPI calls Screenward over MCP and reads each movie resource for the card, poster and credits. You can swipe, save, mark as watched and undo just as in the catalogue. **Back to picks** returns to the catalogue recommendations.
 
 Screenward's discovery tool supports original language, year, genre, minimum rating and sorting. Frame treats “polskie filmy” as original language `pl` and displays that choice with the results. An explicit production-country restriction is unsupported. “Powyżej 7” excludes exactly 7.0. The deck contains up to ten matches from Screenward's shortlist, and hides titles already rated by the current profile.
 
@@ -83,13 +103,23 @@ For a Blueprint-managed service, sync the updated `render.yaml`. For a manually 
 
 Set the public Supabase URL and publishable key before building, and the allowed Supabase user UUIDs on the backend. Set `DATABASE_URL` to the PostgreSQL connection URL on Render. [Free Render Postgres databases expire 30 days after creation](https://render.com/docs/free#30-day-limit). [Authentication and database setup](docs/logowanie-google.md)
 
+### Seed production from a local SQLite catalogue
+
+For an existing local catalogue, run `uv run python -m scripts.export_catalogue` on your workstation. It reads `frame.db` in read-only mode and writes `exports/frame-catalogue.sql` (excluded from Git). This step needs no TMDB access. Use `--source` and `--output` to choose other paths.
+
+1. Check that the Render service's `DATABASE_URL` points at persistent PostgreSQL. Connect your SQL client to that same database and schema with the application role. From outside Render use the [external connection details](https://render.com/docs/postgresql-creating-connecting#external-connections).
+2. Execute the entire UTF-8 file in one session, preferably before switching the web service to the new version. In an open `psql` session you can use `\set ON_ERROR_STOP on` followed by `\i 'C:/path/to/exports/frame-catalogue.sql'`. The script creates three missing catalogue tables and indexes, upserts the exported IDs and replaces only their genre associations in one transaction. Other films and member data are untouched. A failed transaction can be rolled back and retried.
+3. Deploy the linked branch on Render. FastAPI also creates missing tables on startup, so importing after deployment works too. Until the first import the deck is empty. Check the returned `active_movies` count against `GET /api/health` → `catalogue_size` and reload Discover. No restart is required after the SQL import.
+
+For a new selection fetched directly from TMDB, use the [catalogue importer](#import-the-movie-catalogue) with the target database URL. That command retires films outside the new selection.
+
 Render's Debian runtime supplies Git, Node and npm, and makes uv available to Python services with a root `uv.lock`. The build fetches from GitHub, npm and the Python package index. The running service needs outbound HTTPS to OpenRouter and TMDB. [Render runtime tools](https://render.com/docs/native-runtimes#tools-and-utilities) · [Render uv support](https://render.com/docs/uv-version)
 
 ### Diagnosing a deployment
 
 - **Build logs** start with `[render/build]`, the checkout path and the app commit. Look for `[screenward/install]` to see the Node/npm versions, Screenward revision, compilation and installation directory. On failure, the installer prints the stage, command, line and exit code. If a completed build has neither marker, check the service's Build Command and deployed commit.
 - **Runtime logs** include an offline probe when FastAPI starts on Render. It reports the app commit, working directory, selected Node executable, entrypoint source and the presence of the server directory, JavaScript file and dependencies. A missing installation directory points to the build command or its output. An existing directory with a missing `dist/index.js` points to an incomplete installation. If `source=SCREENWARD_ENTRYPOINT` appears, check the override in the service's environment.
-- **MCP verification** runs during both build and Render startup. Look for `Screenward MCP initialized and all three search tools are available.` This confirms that Node started, the handshake succeeded and Screenward advertised the required search tools. On failure, the probe logs the failing stage and Node startup errors. A failed build check stops deployment. If the startup probe fails, the curated catalogue remains available.
+- **MCP verification** runs during both build and Render startup. Look for `Screenward MCP initialized and all three search tools are available.` This confirms that Node started, the handshake succeeded and Screenward advertised the required search tools. On failure, the probe logs the failing stage and Node startup errors. A failed build check stops deployment. If the startup probe fails, the database catalogue remains available.
 - **Live search** from Discover verifies the OpenRouter and TMDB credentials and outbound access. Search logs show the selected tool and resource count. The offline probe uses a placeholder key and never sends a search query.
 
 ## Android and iOS
@@ -106,7 +136,7 @@ The backend defaults to `frame.db` (SQLite), which survives server restarts and 
 
 FastAPI uses the verified Supabase user ID (`sub`) to find the same profile across sessions and devices. **Pass**, **Watch it** and **Seen it** save one current choice per account and movie, including search results. **Undo** affects only that account.
 
-Existing SQLite and PostgreSQL databases need no schema migration. Each account starts with a fresh profile. Votes on the former shared profile (`default`) and anonymous device profiles have no verified owner, so they remain in the database separately.
+The importer and API use SQLAlchemy to create missing tables. The demo JSON has been removed. There is no backfill of demo cards. History entries without a matching catalogue or Screenward card are ignored.
 
 ## Verify
 
@@ -125,14 +155,16 @@ Backend tests cover signed tokens, membership, isolation between accounts and le
 - `src/auth.ts`: Supabase session lifecycle and Google OAuth callbacks.
 - `src/api.ts`: typed API client with session access tokens.
 - `backend/auth.py`: access-token verification and membership checks.
-- `backend/main.py`: FastAPI endpoints, SQLAlchemy persistence, and recommendation ranking.
-- `backend/catalogue.json`: curated demo films; ratings are static sample values, not a live feed.
+- `backend/main.py`: FastAPI endpoints, preferences, voting and undo.
+- `backend/db.py`: shared SQLAlchemy configuration and models.
+- `backend/catalogue.py`: database-backed cards, filtering and recommendation ranking.
+- `backend/tmdb.py` and `scripts/import_catalogue.py`: TMDB client and resumable catalogue import.
 - `backend/tests/`: API integration tests with an isolated database.
 
 ## Scope and next steps
 
 Before a public release, add sharing controls for separate groups, rate limits, migrations (schema creation currently uses SQLAlchemy `create_all`), operational monitoring, and production hosting.
 
-The curated deck uses a finite local catalogue. Natural-language search retrieves TMDB metadata through Screenward and stores the returned cards for watchlists. Review TMDB attribution and licensing before commercial distribution. This product is not endorsed or certified by TMDB.
+Natural-language search stores Screenward results separately for watchlists. Search results do not enter Discover unless imported. The approved [TMDB logo](https://www.themoviedb.org/about/logos-attribution) and notice appear under Taste → About Frame. Review [TMDB licensing](https://developer.themoviedb.org/docs/faq) before commercial distribution.
 
 The UI uses React Native's built-in Animated/PanResponder and local React state in this first version. Dedicated animation/server-state libraries and URL routing can be introduced as the app grows.

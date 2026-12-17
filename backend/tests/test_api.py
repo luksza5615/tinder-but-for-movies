@@ -13,14 +13,36 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.schema import CreateSchema, DropSchema
 
 from backend.auth import signing_keys
-from backend.main import Base, Event, MOVIES, Profile, Vote, app, database_engine, get_db
+from backend.db import Base, Event, Profile, Vote, database_engine
+from backend.main import app, get_db
 from backend.movie_search import SearchError
+from backend.tmdb import Film
+from scripts.import_catalogue import Snapshot, publish
 
 
 PROJECT_URL = "https://frame-test.supabase.co"
 MEMBER_A = "cf4f7563-b9c3-4629-8c12-4993bd7a7bba"
 MEMBER_B = "041da7c3-eed0-41bd-b204-a3593431a7ef"
 SIGNER = ec.generate_private_key(ec.SECP256R1())
+
+GENRES = {878: "Sci-Fi", 18: "Drama", 35: "Comedy", 10749: "Romance"}
+MOVIES = [
+    dict(id=key, title=f"Movie {key}", year=2020, runtime=100, rating=8.5, genres=genres,
+         overview="Test", director="", cast="", tagline="", poster="", backdrop="", color="#38464a")
+    for key, genres in [(1, ["Sci-Fi", "Drama"]), (2, ["Drama"]), (3, ["Comedy"]),
+                        (4, ["Sci-Fi"]), (5, ["Romance"]), (194, ["Romance", "Comedy"])]
+]
+
+
+def snapshot(movies=MOVIES):
+    genre_ids = {name: key for key, name in GENRES.items()}
+    films = {m["id"]: Film(
+        id=m["id"], title=m["title"], release_date="2020-01-01", runtime=m["runtime"],
+        rating=m["rating"], popularity=100 - position, vote_count=10,
+        genre_ids=[genre_ids[g] for g in m["genres"]], overview=m["overview"],
+        poster_path="", backdrop_path="", director="", cast="", tagline="",
+    ) for position, m in enumerate(movies)}
+    return Snapshot(limit=len(films), language="en-US", genres=GENRES, films=films)
 
 
 @pytest.fixture
@@ -45,6 +67,8 @@ def db_sessions(tmp_path):
 
 @pytest.fixture
 def client(monkeypatch, db_sessions):
+    with db_sessions.begin() as db:
+        publish(db, snapshot())
     monkeypatch.setenv("EXPO_PUBLIC_SUPABASE_URL", PROJECT_URL)
     monkeypatch.setenv("SUPABASE_ALLOWED_USER_IDS", f"{MEMBER_A}, {MEMBER_B}")
     public_key = jwt.algorithms.ECAlgorithm.to_jwk(SIGNER.public_key(), as_dict=True)
@@ -68,7 +92,8 @@ def member_headers(subject=MEMBER_A, signer=SIGNER, **changes):
     return {"Authorization": f"Bearer {token}"}
 
 
-def test_render_startup_checks_mcp_even_before_first_search(monkeypatch):
+def test_render_startup_checks_mcp_even_before_first_search(monkeypatch, db_sessions):
+    monkeypatch.setattr("backend.main.SessionLocal", db_sessions)
     monkeypatch.setenv("RENDER", "true")
     probe = AsyncMock(side_effect=SearchError(503, "Screenward is missing"))
     monkeypatch.setattr("backend.main.verify_screenward", probe)
@@ -347,3 +372,75 @@ def test_search_results_support_persistent_votes_and_undo(client, monkeypatch):
     assert client.get("/api/watchlist/others", headers=b).json() == []
     assert client.get("/api/state", headers=a).json()["votes"] == []
     assert client.get("/api/state", headers=b).json()["votes"] == [{"movie": movie, "action": "watched"}]
+
+
+def test_catalogue_replacement_is_atomic_and_history_stays_readable(client, db_sessions):
+    headers = member_headers()
+    client.post("/api/votes", headers=headers, json={"movie_id": 1, "action": "like"}).raise_for_status()
+    replacement = snapshot([{**MOVIES[1], "title": "New title", "genres": ["Sci-Fi"]},
+                            {**MOVIES[2], "id": 200}])
+    replacement.genres[878] = "Science Fiction"
+    with pytest.raises(RuntimeError):
+        with db_sessions.begin() as db:
+            publish(db, replacement)
+            raise RuntimeError("Rollback")
+    assert client.get("/api/health").json()["catalogue_size"] == len(MOVIES)
+    with db_sessions.begin() as db:
+        assert publish(db, replacement) == {"inserted": 1, "refreshed": 1, "retired": 5}
+    with db_sessions.begin() as db:
+        assert publish(db, replacement) == {"inserted": 0, "refreshed": 2, "retired": 0}
+    assert client.get("/api/health").json()["catalogue_size"] == 2
+    state = client.get("/api/state", headers=headers).json()
+    assert state["catalogue_size"] == 2 and "Sci-Fi" in state["genres"]
+    assert state["votes"] == [{"movie": MOVIES[0], "action": "like"}]
+    movies = client.get("/api/recommendations", headers=headers).json()
+    assert [m["id"] for m in movies] == [2, 200]
+    assert movies[0]["title"] == "New title" and movies[0]["genres"] == ["Sci-Fi"]
+    assert client.post("/api/undo", headers=headers).json() == {"movie_id": 1}
+    assert len(client.get("/api/recommendations", headers=headers).json()) == 2
+
+
+def test_rank_then_limit_and_undo_respects_filters(client, db_sessions):
+    films = [{**MOVIES[0], "id": i} for i in range(1, 65)] + [MOVIES[-1], MOVIES[4] | {"id": 65}]
+    with db_sessions.begin() as db:
+        publish(db, snapshot(films))
+    headers = member_headers()
+    path = "/api/recommendations"
+    assert len(client.get(path, headers=headers).json()) == 20
+    for limit in [0, 51]:
+        assert client.get(path, headers=headers, params={"limit": limit}).status_code == 422
+    client.post("/api/votes", headers=headers, json={"movie_id": 194, "action": "like"}).raise_for_status()
+    first = client.get(path, headers=headers, params={"limit": 1, "prefer_id": 194}).json()
+    assert first[0]["id"] == 65
+    undone = client.post("/api/undo", headers=headers).json()["movie_id"]
+    params = {"limit": 1, "prefer_id": undone}
+    assert client.get(path, headers=headers, params=params).json()[0]["id"] == 194
+    client.put("/api/preferences", headers=headers, json={"genres": ["Sci-Fi"]}).raise_for_status()
+    assert client.get(path, headers=headers, params=params).json()[0]["id"] == 1
+
+
+def test_search_cannot_overwrite_catalogue_or_duplicate_genre_weight(client, monkeypatch):
+    partial = {**MOVIES[0], "title": "From search", "genres": ["Comedy"], "source": "screenward"}
+    monkeypatch.setattr("backend.main.search_movies", AsyncMock(return_value={"movies": [partial], "filters": []}))
+    headers = member_headers()
+    client.post("/api/movies/search", headers=headers, json={"query": "film"}).raise_for_status()
+    client.post("/api/votes", headers=headers, json={"movie_id": 1, "action": "like"}).raise_for_status()
+    assert client.get("/api/state", headers=headers).json()["votes"][0]["movie"] == MOVIES[0]
+    deck = client.get("/api/recommendations", headers=headers).json()
+    assert deck[0]["id"] == 2
+    assert not next(m for m in deck if m["id"] == 3)["reason"].startswith("More")
+
+
+def test_no_catalogue_or_orphaned_votes(client, db_sessions):
+    from backend.db import CatalogueMovie, Genre, MovieGenre
+    headers = member_headers()
+    client.post("/api/votes", headers=headers, json={"movie_id": 1, "action": "like"}).raise_for_status()
+    with db_sessions.begin() as db:
+        for model in (MovieGenre, CatalogueMovie, Genre):
+            db.execute(model.__table__.delete())
+    assert client.get("/api/health").json() == {"status": "ok", "catalogue_size": 0}
+    state = client.get("/api/state", headers=headers).json()
+    assert state["votes"] == state["genres"] == [] and state["can_undo"] is False
+    assert client.get("/api/recommendations", headers=headers).json() == []
+    assert client.post("/api/undo", headers=headers).status_code == 409
+    assert client.get("/api/watchlist/others", headers=member_headers(MEMBER_B)).json() == []
