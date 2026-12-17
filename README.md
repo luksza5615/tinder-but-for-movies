@@ -41,17 +41,61 @@ Set the TMDB **v3 API key** in `TMDB_API_KEY` and use the same `DATABASE_URL` as
 ```sh
 # Validate a sample without publishing or changing the checkpoint.
 uv run --env-file .env python -m scripts.import_catalogue --limit 20 --dry-run
-# Publish a full snapshot (the defaults).
+# Merge 1000 films (the defaults).
 uv run --env-file .env python -m scripts.import_catalogue --limit 1000 --language en-US
 # Continue an interrupted import with its original parameters.
 uv run --env-file .env python -m scripts.import_catalogue --limit 1000 --language en-US --resume
+# Merge the results and save just this batch for manual execution on PostgreSQL.
+uv run --env-file .env python -m scripts.import_catalogue --year 2024 --genres "Action|Comedy" --sql exports/2024.sql
+# Generate SQL without connecting to the application database.
+uv run --env-file .env python -m scripts.import_catalogue --year-from 2010 --year-to 2024 --min-votes 500 --providers Netflix --region PL --sql exports/netflix-pl.sql --sql-only
 ```
 
-[TMDB Discover](https://developer.themoviedb.org/reference/discover-movie) supplies popular films released by the import date. The importer excludes adult and video entries, deduplicates TMDB IDs, and requests [movie details with credits](https://developer.themoviedb.org/reference/movie-details) for each film. Use `--language pl-PL` for Polish metadata. Genre names stay in English for saved preferences. The import needs only TMDB credentials and database access.
+[TMDB Discover](https://developer.themoviedb.org/reference/discover-movie) supplies films released by the import date, including titles marked adult. The importer excludes video entries, deduplicates TMDB IDs, and requests [movie details with credits](https://developer.themoviedb.org/reference/movie-details) for each film. Use `--language pl-PL` for Polish metadata. Genre names stay in English for saved preferences.
 
-**Every successful import replaces the active selection.** A smaller limit also shrinks the deck. Retired cards stay available for existing votes. A failed download or transaction leaves the previous selection active. Run one import per checkout at a time. Progress is kept in `.cache/tmdb-import.json` until publication. Starting a new import without `--resume` replaces that checkpoint.
+**Imports add films and refresh existing TMDB IDs.** Other films keep their status and genre associations. The limit counts refreshed IDs too. For filtered searches the importer accepts fewer matches once all pages have been checked. An empty result or failed download leaves the catalogue unchanged. Run one import per checkout at a time. Progress is kept in `.cache/tmdb-import.json` until success. Repeat the same options with `--resume` to continue. A new download replaces the checkpoint.
+
+Use `--sql FILE.sql` to write the current batch before the database transaction. An existing output file is overwritten. Add `--sql-only` to skip the database entirely. Run the entire UTF-8 file in one PostgreSQL session, for example `psql -v ON_ERROR_STOP=1 -f exports/2024.sql` with the target connection configured. The script creates missing catalogue tables and indexes and can be run repeatedly. The final count covers all active movies. Use `--dry-run` separately to test without writing files or database rows.
+
+| Filter | Example | Meaning |
+|---|---|---|
+| `--year` | `2024` | Primary release year, mutually exclusive with the range options |
+| `--year-from`, `--year-to` | `2010`, `2024` | Inclusive bounds, either can be omitted |
+| `--genres` | `"Sci-Fi\|Drama"` | English names or TMDB IDs |
+| `--exclude-genres` | `"Horror,Documentary"` | Exclude any listed genre |
+| `--min-rating`, `--min-votes` | `6.5`, `500` | Minimum average (0–10) and vote count |
+| `--max-runtime` | `150` | Maximum minutes |
+| `--original-language`, `--country` | `en`, `US` | Original language and country of origin |
+| `--sort-by` | `vote_average.desc` | Defaults to `popularity.desc`. See `--help` for all choices |
+| `--providers`, `--region` | `Netflix`, `PL` | Provider names or IDs require a market. Region alone sets the release market |
+
+For genres and providers, quote lists and use a comma to require all entries or a vertical bar to match any entry. Provider names come from [TMDB's provider list](https://developer.themoviedb.org/reference/watch-providers-movie-list) for the selected market. Availability may include rental and purchase.
 
 Check `catalogue_size` at `GET /api/health`. It counts all active films, including films excluded by runtime filters or previously rated by the member. FastAPI returns up to 20 recommendations by default, with a maximum of 50 per request. Votes, preferences and undo affect the next query.
+
+## Debug in Cursor or VS Code on Windows
+
+1. Open the **repository folder** containing `.vscode/launch.json`. Check that **Python** and **Python Debugger** from Microsoft are enabled. The web profile uses the built-in JavaScript debugger and Microsoft Edge. If using Grok Build from the terminal, open the same working directory in Cursor or VS Code for the breakpoint UI.
+2. On a fresh checkout, run `uv sync --dev` and `pnpm install`. For a quick breakpoint test you can skip sign-in and the web export.
+3. In a PowerShell terminal at the project root, run the following command once per Expo session. Leave it running and wait for Metro to show **localhost:8081**. If prompted to switch ports, stop the other Expo session first.
+
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\debug-web.ps1
+   ```
+
+4. Click the gutter or press **F9** on the first `const [session, setSession]` line in `AuthGate` in [App.tsx](App.tsx), and on the return statement in `health()` in [backend/main.py](backend/main.py).
+5. Press **Ctrl+Shift+D**, select **Frame: Web + API** and press **F5**. Edge opens the Expo development site. If startup has already passed the first breakpoint, refresh the debug tab. Press **F5** to resume. Once Uvicorn is ready, open [API health](http://127.0.0.1:8001/api/health) in a second tab to hit the Python breakpoint. Inspect `catalogue_size(db)` in the Debug Console and resume to see the JSON response.
+
+For **Frame: API** alone, skip Expo and use the health URL directly. **Frame: Web (Edge)** needs Expo running. The PowerShell script points this Expo session at port 8001 so the ordinary server on 8000 can keep running. Both servers use the same local database by default. To sign in, allow `http://localhost:8081/` in your Supabase redirect URLs and use an approved account in the debug browser.
+
+### Trace a vote
+
+Set breakpoints at `await api.vote(target, action)` in [App.tsx](App.tsx), `const response = await fetch(...)` in [src/api.ts](src/api.ts), and the first `if` in `vote()` in [backend/main.py](backend/main.py). Right-click the fetch breakpoint and choose **Edit Breakpoint** to add the condition `path === '/api/votes'`. Save a movie in Discover. This writes a real vote. Inspect `target`, then `body`, then `value`, pressing **F5** between stops. HTTP crosses processes, so stepping into fetch cannot take you directly to Python.
+
+- **F10** steps over, **F11** steps into, **Shift+F11** steps out. Use **Call Stack** to select a frame and **Variables** to inspect its locals.
+- Breakpoints need executable statements. Blank lines, comments and TypeScript types have no runtime instructions. For a hollow breakpoint, wait for the module to load and check that you're using the launched Edge tab on 8081. The exported site on 8000 runs a different bundle.
+- **Shift+F5** stops the compound session. Restart it after Python edits. Expo stays up for frontend changes until **Ctrl+C** in its terminal.
+- For native-only files such as `src/authPlatform.native.ts`, connect a development app to Metro and use [Expo's native debugging instructions](https://docs.expo.dev/debugging/tools/). The Edge profile covers web only.
 
 ## Watchlist
 
@@ -165,6 +209,6 @@ Backend tests cover signed tokens, membership, isolation between accounts and le
 
 Before a public release, add sharing controls for separate groups, rate limits, migrations (schema creation currently uses SQLAlchemy `create_all`), operational monitoring, and production hosting.
 
-Natural-language search stores Screenward results separately for watchlists. Search results do not enter Discover unless imported. The approved [TMDB logo](https://www.themoviedb.org/about/logos-attribution) and notice appear under Taste → About Frame. Review [TMDB licensing](https://developer.themoviedb.org/docs/faq) before commercial distribution.
+Natural-language search stores Screenward results separately for watchlists. Search results do not enter Discover unless imported. The approved [TMDB logo](https://www.themoviedb.org/about/logos-attribution) and notice appear in the footer of each main tab, under About Frame on Taste. Review [TMDB licensing](https://developer.themoviedb.org/docs/faq) before commercial distribution.
 
 The UI uses React Native's built-in Animated/PanResponder and local React state in this first version. Dedicated animation/server-state libraries and URL routing can be introduced as the app grows.

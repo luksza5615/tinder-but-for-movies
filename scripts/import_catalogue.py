@@ -1,4 +1,4 @@
-"""Download a complete snapshot before publishing it to the Frame database."""
+"""Merge TMDB films into Frame or generate a standalone PostgreSQL script."""
 import argparse
 import asyncio
 from datetime import date, datetime, timedelta, timezone
@@ -10,23 +10,92 @@ import time
 
 import httpx
 from pydantic import BaseModel, Field, ValidationError
-from sqlalchemy import delete, insert, select, update
+from sqlalchemy import delete, insert, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from backend.db import ROOT, Base, CatalogueMovie, Genre, MovieGenre, SessionLocal, engine, insert_for
 from backend.tmdb import Film, ImportFailure, Summary, TMDB
+from scripts.export_catalogue import write_catalogue_sql
+
+
+SORTS = [f"{key}.{direction}" for key in ("popularity", "vote_average", "vote_count",
+         "primary_release_date", "revenue", "title", "original_title") for direction in ("asc", "desc")]
+
+
+def resolve_ids(value: str, names: dict[int, str], label: str) -> str:
+    """Translate English names while preserving TMDB's AND/OR separator."""
+    separator = "|" if "|" in value else ","
+    if "|" in value and "," in value:
+        raise ImportFailure(f"Use either ',' or '|' in {label}, not both.")
+    ids = []
+    for token in value.split(separator):
+        key = token.strip().casefold()
+        if label == "genres" and key in ("sci-fi", "scifi"):
+            key = "science fiction"
+        matches = [str(i) for i, name in names.items() if key in (str(i), name.casefold())]
+        if len(matches) != 1:
+            raise ImportFailure(f"Unknown or ambiguous {label} entry: {token!r}. Use an English name or TMDB ID.")
+        ids.append(matches[0])
+    return separator.join(ids)
+
+
+class Filters(BaseModel):
+    year_from: int | None = None
+    year_to: int | None = None
+    genres: str | None = None
+    exclude_genres: str | None = None
+    min_rating: float | None = Field(default=None, ge=0, le=10)
+    min_votes: int | None = Field(default=None, ge=0)
+    max_runtime: int | None = Field(default=None, gt=0)
+    original_language: str | None = Field(default=None, pattern="^[a-z]{2}$")
+    country: str | None = Field(default=None, pattern="^[A-Z]{2}$")
+    sort_by: str = "popularity.desc"
+    providers: str | None = None
+    region: str | None = Field(default=None, pattern="^[A-Z]{2}$")
+
+    def period(self, today: date):
+        start = date(self.year_from, 1, 1) if self.year_from is not None else None
+        end = min(today, date(self.year_to, 12, 31)) if self.year_to is not None else today
+        if start and start > end:
+            raise ValueError("The release range is reversed or entirely in the future.")
+        return start, end
+
+    async def query(self, api: TMDB, genres: dict[int, str]):
+        params = {
+            "sort_by": self.sort_by, "vote_average.gte": self.min_rating,
+            "vote_count.gte": self.min_votes, "with_runtime.lte": self.max_runtime,
+            "with_original_language": self.original_language, "with_origin_country": self.country,
+            "region": self.region,
+        }
+        if self.genres is not None:
+            params["with_genres"] = resolve_ids(self.genres, genres, "genres")
+        if self.exclude_genres is not None:
+            params["without_genres"] = resolve_ids(self.exclude_genres, genres, "genres")
+        if self.providers is not None:
+            params["watch_region"] = self.region
+            params["with_watch_providers"] = resolve_ids(self.providers, await api.providers(self.region), "providers")
+        return {key: value for key, value in params.items() if value is not None}
 
 
 class Snapshot(BaseModel):
     limit: int = Field(gt=0)
     language: str
+    sql_only: bool = False
+    filters: Filters = Field(default_factory=Filters)
     periods: list[tuple[date | None, date]] = Field(default_factory=lambda: [(None, date.today())])
     genres: dict[int, str] = Field(default_factory=dict)
     films: dict[int, Film] = Field(default_factory=dict)
     next_page: int = 1
     duplicates: int = 0
     rejected: int = 0
+
+    def complete(self) -> bool:
+        # A narrow search can run out of matches before reaching the requested cap.
+        filtered = self.filters.model_dump(exclude={"sort_by"}, exclude_none=True)
+        return len(self.films) == self.limit or (
+            bool(filtered) and not self.periods and 0 < len(self.films) < self.limit
+        )
 
     def advance(self, total_pages: int):
         if self.next_page < min(total_pages, 500):
@@ -62,8 +131,11 @@ async def download(api: TMDB, snapshot: Snapshot, checkpoint: Path | None):
     if not snapshot.genres:
         snapshot.genres = await api.genres()
     films = snapshot.films
+    query = await snapshot.filters.query(api, snapshot.genres)
+    if checkpoint:
+        snapshot.save(checkpoint)
     while len(films) < snapshot.limit and snapshot.periods:
-        page = await api.discover(snapshot.next_page, *snapshot.periods[-1])
+        page = await api.discover(snapshot.next_page, *snapshot.periods[-1], **query)
         pending = {}
         for record in page.results:
             try:
@@ -71,7 +143,7 @@ async def download(api: TMDB, snapshot: Snapshot, checkpoint: Path | None):
             except ValidationError:
                 snapshot.rejected += 1
                 continue
-            if movie.adult or movie.video:
+            if movie.video:
                 snapshot.rejected += 1
                 continue
             if movie.id in films or movie.id in pending:
@@ -104,7 +176,7 @@ async def download(api: TMDB, snapshot: Snapshot, checkpoint: Path | None):
             raise failure
         print(f"Page {page.page}: {len(films)}/{snapshot.limit} films, "
               f"{snapshot.duplicates} duplicates, {snapshot.rejected} rejected.", flush=True)
-    if len(films) != snapshot.limit:
+    if not snapshot.complete():
         raise ImportFailure(f"Only {len(films)} of {snapshot.limit} requested films available. "
                             "Choose a smaller limit or a new import.")
 
@@ -115,35 +187,37 @@ def upsert(db: Session, model, rows: list[dict]):
         index_elements=["id"], set_={key: statement.excluded[key] for key in rows[0] if key != "id"}))
 
 
-def publish(db: Session, snapshot: Snapshot) -> dict[str, int]:
-    """The caller owns one transaction for all chunks, including deactivation."""
-    if len(snapshot.films) != snapshot.limit or not snapshot.genres:
+def catalogue_rows(snapshot: Snapshot):
+    if not snapshot.complete() or not snapshot.genres:
         raise ImportFailure("Refusing to publish an incomplete catalogue.")
     imported_at = datetime.now(timezone.utc)
-    previous = dict(db.execute(select(CatalogueMovie.id, CatalogueMovie.active)).all())
-    upsert(db, Genre, [{"id": key, "name": "Sci-Fi" if name == "Science Fiction" else name}
-                       for key, name in snapshot.genres.items()])
-    db.execute(update(CatalogueMovie).where(CatalogueMovie.active).values(active=False))
-    films = list(snapshot.films.values())
+    genres = [{"id": key, "name": "Sci-Fi" if name == "Science Fiction" else name}
+              for key, name in snapshot.genres.items()]
+    films = [dict(movie.model_dump(exclude={"genre_ids"}), active=True, imported_at=imported_at)
+             for movie in snapshot.films.values()]
+    links = [{"movie_id": movie.id, "genre_id": genre, "position": position}
+             for movie in snapshot.films.values() for position, genre in enumerate(movie.genre_ids)]
+    return genres, films, links
+
+
+def publish(db: Session, snapshot: Snapshot) -> dict[str, int]:
+    """Merge a download in one transaction, leaving all other films untouched."""
+    genres, films, links = catalogue_rows(snapshot)
+    upsert(db, Genre, genres)
+    refreshed = 0
     # Keep multi-row statements below SQLite's traditional bind parameter limit.
     for offset in range(0, len(films), 50):
         batch = films[offset:offset + 50]
-        rows = [dict(movie.model_dump(exclude={"genre_ids"}), active=True, imported_at=imported_at)
-                for movie in batch]
-        upsert(db, CatalogueMovie, rows)
-        db.execute(delete(MovieGenre).where(MovieGenre.movie_id.in_([movie.id for movie in batch])))
-        links = [{"movie_id": movie.id, "genre_id": genre, "position": position}
-                 for movie in batch for position, genre in enumerate(movie.genre_ids)]
-        if links:
-            db.execute(insert(MovieGenre), links)
-    return {
-        "inserted": len(snapshot.films.keys() - previous.keys()),
-        "refreshed": len(snapshot.films.keys() & previous.keys()),
-        "retired": sum(active for key, active in previous.items() if key not in snapshot.films),
-    }
+        ids = [row["id"] for row in batch]
+        refreshed += len(db.scalars(select(CatalogueMovie.id).where(CatalogueMovie.id.in_(ids))).all())
+        upsert(db, CatalogueMovie, batch)
+        db.execute(delete(MovieGenre).where(MovieGenre.movie_id.in_(ids)))
+    if links:
+        db.execute(insert(MovieGenre), links)
+    return {"inserted": len(films) - refreshed, "refreshed": refreshed}
 
 
-async def run(args: argparse.Namespace):
+async def run(args: argparse.Namespace, filters: Filters):
     key = os.getenv("TMDB_API_KEY", "").strip()
     if not key:
         raise ImportFailure("Set TMDB_API_KEY to the TMDB v3 API key.")
@@ -152,43 +226,82 @@ async def run(args: argparse.Namespace):
         if not checkpoint.is_file():
             raise ImportFailure("No unfinished import. Run without --resume.")
         snapshot = Snapshot.model_validate_json(checkpoint.read_bytes())
-        if (snapshot.limit, snapshot.language) != (args.limit, args.language):
-            raise ImportFailure("Use the original --limit and --language when resuming.")
+        if "filters" not in snapshot.model_fields_set:
+            raise ImportFailure("This checkpoint predates adult-inclusive discovery. Restart without --resume.")
+        if snapshot.sql_only and not (args.sql_only or args.dry_run):
+            raise ImportFailure("Resume this SQL-only download with --sql FILE --sql-only.")
+        if (snapshot.limit, snapshot.language, snapshot.filters) != (args.limit, args.language, filters):
+            raise ImportFailure("Use the original --limit, --language and filters when resuming.")
     else:
-        snapshot = Snapshot(limit=args.limit, language=args.language)
-        if not args.dry_run:
-            snapshot.save(checkpoint)
+        snapshot = Snapshot(limit=args.limit, language=args.language, filters=filters, sql_only=args.sql_only,
+                            periods=[filters.period(date.today())])
     async with httpx.AsyncClient(timeout=20) as client:
         await download(TMDB(client, key, args.language), snapshot, None if args.dry_run else checkpoint)
     if args.dry_run:
         print(f"Dry run: {len(snapshot.films)} valid films. Database unchanged.")
         return
-    Base.metadata.create_all(engine)
-    with SessionLocal.begin() as db:
-        stats = publish(db, snapshot)
+    if args.sql:
+        write_catalogue_sql(args.sql, *catalogue_rows(snapshot))
+        print(f"Wrote {len(snapshot.films)} films to {args.sql}")
+    if not args.sql_only:
+        Base.metadata.create_all(engine)
+        with SessionLocal.begin() as db:
+            stats = publish(db, snapshot)
+        print(f"Published {len(snapshot.films)} films ({stats['inserted']} inserted, "
+              f"{stats['refreshed']} refreshed).")
     try:
         checkpoint.unlink(missing_ok=True)
     except OSError:
-        # The database transaction has already committed.
         print("Warning: could not remove the completed checkpoint. Start the next import without --resume.",
               file=sys.stderr)
-    print(f"Published {len(snapshot.films)} films ({stats['inserted']} inserted, "
-          f"{stats['refreshed']} refreshed, {stats['retired']} retired).")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--limit", default=1000, type=int, help="Target number of active films (default 1000)")
+    parser.add_argument("--limit", default=1000, type=int, help="Films to fetch (cap for filtered imports, default 1000)")
     parser.add_argument("--language", default="en-US", help="TMDB metadata language (default en-US)")
     parser.add_argument("--dry-run", action="store_true", help="Download and validate without publishing")
     parser.add_argument("--resume", action="store_true", help="Continue the last unfinished import")
+    parser.add_argument("--sql", type=Path, metavar="FILE", help="Also write this batch as PostgreSQL SQL")
+    parser.add_argument("--sql-only", action="store_true", help="With --sql, skip database writes")
+    group = parser.add_argument_group("TMDB filters", "Names or IDs: ',' means AND, '|' means OR. Quote lists.")
+    group.add_argument("--year", type=int, help="Primary release year")
+    group.add_argument("--year-from", type=int, help="First release year (inclusive)")
+    group.add_argument("--year-to", type=int, help="Last release year (inclusive)")
+    group.add_argument("--genres", help="English genre names or TMDB IDs")
+    group.add_argument("--exclude-genres", help="Comma-separated English genre names or TMDB IDs")
+    group.add_argument("--min-rating", type=float, help="Minimum TMDB rating (0-10)")
+    group.add_argument("--min-votes", type=int, help="Minimum number of votes")
+    group.add_argument("--max-runtime", type=int, help="Maximum runtime in minutes")
+    group.add_argument("--original-language", type=str.lower, help="Original language code, e.g. en")
+    group.add_argument("--country", type=str.upper, help="Production country code, e.g. US")
+    group.add_argument("--sort-by", choices=SORTS, default="popularity.desc", help="Default: popularity.desc")
+    group.add_argument("--providers", help="Provider names or TMDB IDs, requires --region")
+    group.add_argument("--region", type=str.upper, help="Release and streaming market, e.g. PL")
     args = parser.parse_args()
     if args.limit < 1:
         parser.error("--limit must be positive")
+    if args.sql_only and not args.sql:
+        parser.error("--sql-only requires --sql FILE")
+    if args.sql and (args.sql.suffix.lower() != ".sql" or args.dry_run):
+        parser.error("--sql requires a .sql file and cannot be combined with --dry-run")
+    if args.year is not None:
+        if args.year_from is not None or args.year_to is not None:
+            parser.error("Use --year or a year range, not both")
+        args.year_from = args.year_to = args.year
+    if args.providers is not None and not args.region:
+        parser.error("--providers requires --region")
+    if args.exclude_genres and "|" in args.exclude_genres:
+        parser.error("Use commas for --exclude-genres")
+    try:
+        filters = Filters.model_validate(vars(args))
+        filters.period(date.today())
+    except ValueError as error:
+        parser.error(str(error))
     logging.getLogger("httpx").setLevel(logging.WARNING)  # v3 query strings contain the key
     try:
-        asyncio.run(run(args))
-    except (ImportFailure, OSError, ValidationError) as error:
+        asyncio.run(run(args, filters))
+    except (ImportFailure, OSError, ValueError) as error:
         sys.exit(f"Import failed: {error}")
     except SQLAlchemyError as error:
         sys.exit(f"Import failed: database error ({type(error).__name__}). Check DATABASE_URL and permissions.")

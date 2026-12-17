@@ -354,7 +354,7 @@ function Frame({ userId, email }: { userId: string; email?: string }) {
                     <View style={s.emptyIcon}><Icon name="film" size={35} color={C.accent} /></View>
                     <Text style={s.sectionTitle}>No films in the catalogue yet.</Text>
                     <Text style={s.emptySearchText}>Try a search or check back after the first import.</Text>
-                    <Button label="Refresh catalogue" icon="refresh-cw" onPress={() => void perform(refresh)} />
+                    <Button label="Refresh catalogue" icon="refresh-cw" style={{ alignSelf: 'center' }} onPress={() => void perform(refresh)} />
                   </View> : <View style={s.emptyDeck}>
                     <View style={s.emptyIcon}><Icon name="check" size={35} color={C.accent} /></View>
                     <Text style={s.sectionTitle}>That's a wrap.</Text>
@@ -382,12 +382,12 @@ function Frame({ userId, email }: { userId: string; email?: string }) {
             <View style={s.preferencesPanel}>
               <PreferenceForm screen="taste" preferences={state.preferences} genres={state.genres} busy={busy} onSave={savePreferences} />
             </View>
-            <View style={{ marginTop: 32, gap: 12, maxWidth: 450 }}>
-              <Text style={s.panelTitle}>About Frame</Text>
-              <Image source={require('./assets/tmdb.png')} accessibilityLabel="TMDB" resizeMode="contain" style={{ width: 108, height: 14 }} />
-              <Text style={s.smallMuted}>This product uses the TMDB API but is not endorsed or certified by TMDB.</Text>
-            </View>
           </>}
+          <View style={s.footer}>
+            {tab === 'taste' && <Text style={s.panelTitle}>About Frame</Text>}
+            <Image source={require('./assets/tmdb.png')} accessibilityLabel="TMDB" resizeMode="contain" style={s.tmdbLogo} />
+            <Text style={[s.smallMuted, { textAlign: 'center' }]}>This product uses the TMDB API but is not endorsed or certified by TMDB.</Text>
+          </View>
         </ScrollView>
       </>}
       {!desktop && nav(true)}
@@ -598,6 +598,8 @@ function PreferenceForm(props: PreferenceFormProps) {
 }
 
 const s = StyleSheet.create({
+  footer: { marginTop: 'auto', paddingTop: 32, alignItems: 'center', gap: 8 },
+  tmdbLogo: { width: 92, height: 12 },
   filmSearch: { flexDirection: 'row', gap: 10, marginBottom: 22 },
   iconButton: { width: 44, minHeight: 44, paddingHorizontal: 0, paddingVertical: 0, alignSelf: 'stretch' },
   searchSummary: { flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 22 },

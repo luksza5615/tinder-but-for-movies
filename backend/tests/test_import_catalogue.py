@@ -4,9 +4,12 @@ from pathlib import Path
 
 import httpx
 import pytest
+from sqlalchemy.orm import sessionmaker
 
+from backend.db import CatalogueMovie, database_engine
 from backend.tmdb import ImportFailure, TMDB
-from scripts.import_catalogue import Snapshot, download
+from scripts import import_catalogue as importer
+from scripts.import_catalogue import Filters, Snapshot, download
 
 
 def summary(key):
@@ -39,12 +42,12 @@ def test_discovery_parameters_retry_enrichment_and_deduplication():
         assert params["language"] == "pl-PL"
         if path == "/3/discover/movie":
             assert params["primary_release_date.lte"] == "2026-03-04"
-            assert params["include_adult"] == params["include_video"] == "false"
+            assert params["include_adult"] == "true" and params["include_video"] == "false"
             assert params["sort_by"] == "popularity.desc"
             page = int(params["page"])
             if requests.count(path) == 1:
                 return httpx.Response(429, headers={"Retry-After": "0"})
-            records = ([summary(1), summary(1), {}, {**summary(3), "adult": True}]
+            records = ([{**summary(1), "adult": True}, summary(1), {}, {**summary(3), "video": True}]
                        if page == 1 else [summary(1), summary(2)])
             return httpx.Response(200, json={"page": page, "total_pages": 2, "results": records})
         assert params["append_to_response"] == "credits"
@@ -139,8 +142,6 @@ def test_checkpoint_retries_a_transient_windows_file_lock(monkeypatch, tmp_path)
 
 
 def test_dry_run_never_opens_database(monkeypatch, tmp_path):
-    from scripts import import_catalogue as importer
-
     async def download_stub(api, snapshot, checkpoint):
         assert checkpoint is None
 
@@ -151,3 +152,86 @@ def test_dry_run_never_opens_database(monkeypatch, tmp_path):
     monkeypatch.setattr("sys.argv", ["import_catalogue", "--limit", "3", "--dry-run"])
     importer.main()
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("sql_only", [True, False])
+def test_filtered_cli_exports_only_current_batch(monkeypatch, tmp_path, sql_only):
+    output = tmp_path / "exports" / "new.sql"
+    local = tmp_path / "local.db"
+    engine = database_engine(f"sqlite:///{local}")
+    sessions = sessionmaker(engine)
+    monkeypatch.setattr(importer, "engine", engine)
+    monkeypatch.setattr(importer, "SessionLocal", sessions)
+    monkeypatch.setattr(importer, "ROOT", tmp_path)
+    monkeypatch.setenv("TMDB_API_KEY", "dummy")
+    key = 1
+
+    def respond(request):
+        path, params = request.url.path, request.url.params
+        if path.endswith("/genre/movie/list"):
+            return httpx.Response(200, json={"genres": [{"id": 878, "name": "Science Fiction"},
+                {"id": 18, "name": "Drama"}, {"id": 27, "name": "Horror"}]})
+        if path.endswith("/watch/providers/movie"):
+            assert params["watch_region"] == "PL"
+            return httpx.Response(200, json={"results": [{"provider_id": 8, "provider_name": "Netflix"}]})
+        if path.endswith("/discover/movie"):
+            expected = {
+                "primary_release_date.gte": "2021-01-01", "primary_release_date.lte": "2021-12-31",
+                "with_genres": "878|18", "without_genres": "27", "vote_average.gte": "6.5",
+                "vote_count.gte": "0", "with_runtime.lte": "150", "with_original_language": "en",
+                "with_origin_country": "US", "sort_by": "vote_average.desc", "region": "PL",
+                "watch_region": "PL", "with_watch_providers": "8",
+            }
+            assert dict(params).items() >= expected.items()
+            movie = {**summary(key), "release_date": "2021-05-01", "overview": "O'Brien"}
+            return httpx.Response(200, json={"results": [movie], "page": 1, "total_pages": 1})
+        return httpx.Response(200, json=details(key))
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(respond), **kw))
+    args = ["import_catalogue", "--year", "2021", "--genres", "sci-fi|18", "--exclude-genres", "Horror",
+            "--min-rating", "6.5", "--min-votes", "0", "--max-runtime", "150", "--original-language", "EN",
+            "--country", "us", "--sort-by", "vote_average.desc", "--region", "pl", "--providers", "netflix"]
+    if not sql_only:
+        monkeypatch.setattr("sys.argv", args)
+        importer.main()
+    key = 2
+    monkeypatch.setattr("sys.argv", args + ["--sql", str(output)] + (["--sql-only"] if sql_only else []))
+    importer.main()
+    script = output.read_text(encoding="utf-8")
+    assert "Film 2" in script and "Film 1" not in script and "O''Brien" in script
+    assert "WHERE movie_id IN (2)" in script and "2021-05-01" in script
+    assert not (tmp_path / ".cache/tmdb-import.json").exists()
+    if sql_only:
+        assert not local.exists()
+    else:
+        with sessions() as db:
+            assert db.get(CatalogueMovie, 1).active and db.get(CatalogueMovie, 2).active
+    engine.dispose()
+
+
+def test_year_range_and_resume_filters(monkeypatch, tmp_path):
+    filters = Filters(year_from=2010, year_to=2024)
+    assert filters.period(date(2024, 6, 1)) == (date(2010, 1, 1), date(2024, 6, 1))
+    data = Snapshot(limit=1000, language="en-US", filters=filters, sql_only=True)
+    data.save(tmp_path / ".cache/tmdb-import.json")
+    monkeypatch.setattr(importer, "ROOT", tmp_path)
+    monkeypatch.setenv("TMDB_API_KEY", "dummy")
+    monkeypatch.setattr("sys.argv", ["import_catalogue", "--resume", "--dry-run", "--year", "2020"])
+    with pytest.raises(SystemExit, match="filters"):
+        importer.main()
+    monkeypatch.setattr("sys.argv", ["import_catalogue", "--resume"])
+    with pytest.raises(SystemExit, match="SQL-only"):
+        importer.main()
+
+
+@pytest.mark.parametrize("args", [
+    "--year 2022 --year-to 2024", "--year-from 2020 --year-to 2019", "--providers 8",
+    "--min-votes -1", "--min-rating 11", "--max-runtime 0", "--country USA", "--region 12",
+    "--original-language en-US", "--sort-by invalid", "--sql-only", "--sql x.sql --dry-run", "--sql x.db",
+])
+def test_invalid_cli_options_fail_before_download(monkeypatch, args):
+    monkeypatch.setattr("sys.argv", ["import_catalogue", *args.split()])
+    with pytest.raises(SystemExit) as exc:
+        importer.main()
+    assert exc.value.code == 2

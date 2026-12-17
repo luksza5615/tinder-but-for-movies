@@ -77,6 +77,15 @@ class GenreList(BaseModel):
     genres: list[GenreInfo] = Field(min_length=1)
 
 
+class Provider(BaseModel):
+    provider_id: int = Field(gt=0)
+    provider_name: str
+
+
+class ProviderList(BaseModel):
+    results: list[Provider]
+
+
 class Page(BaseModel):
     page: int
     total_pages: int = Field(ge=0)
@@ -141,12 +150,17 @@ class TMDB:
         result = await self.get("genre/movie/list", GenreList, language="en")
         return {g.id: g.name for g in result.genres}
 
-    async def discover(self, page: int, start: date | None, end: date) -> Page:
+    async def providers(self, region: str) -> dict[int, str]:
+        result = await self.get("watch/providers/movie", ProviderList, language="en-US", watch_region=region)
+        return {p.provider_id: p.provider_name for p in result.results}
+
+    async def discover(self, page: int, start: date | None, end: date,
+                       sort_by: str = "popularity.desc", **filters) -> Page:
         dates = {"primary_release_date.lte": end.isoformat()}
         if start:
             dates["primary_release_date.gte"] = start.isoformat()
-        result = await self.get("discover/movie", Page, page=page, sort_by="popularity.desc",
-                                include_adult=False, include_video=False, **dates)
+        result = await self.get("discover/movie", Page, page=page, sort_by=sort_by,
+                                include_adult=True, include_video=False, **dates, **filters)
         if result.page != page:
             raise ImportFailure(f"TMDB returned the wrong page for page {page}.")
         return result

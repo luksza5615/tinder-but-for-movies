@@ -374,7 +374,7 @@ def test_search_results_support_persistent_votes_and_undo(client, monkeypatch):
     assert client.get("/api/state", headers=b).json()["votes"] == [{"movie": movie, "action": "watched"}]
 
 
-def test_catalogue_replacement_is_atomic_and_history_stays_readable(client, db_sessions):
+def test_catalogue_merge_is_atomic_and_history_stays_readable(client, db_sessions):
     headers = member_headers()
     client.post("/api/votes", headers=headers, json={"movie_id": 1, "action": "like"}).raise_for_status()
     replacement = snapshot([{**MOVIES[1], "title": "New title", "genres": ["Sci-Fi"]},
@@ -386,18 +386,19 @@ def test_catalogue_replacement_is_atomic_and_history_stays_readable(client, db_s
             raise RuntimeError("Rollback")
     assert client.get("/api/health").json()["catalogue_size"] == len(MOVIES)
     with db_sessions.begin() as db:
-        assert publish(db, replacement) == {"inserted": 1, "refreshed": 1, "retired": 5}
+        assert publish(db, replacement) == {"inserted": 1, "refreshed": 1}
     with db_sessions.begin() as db:
-        assert publish(db, replacement) == {"inserted": 0, "refreshed": 2, "retired": 0}
-    assert client.get("/api/health").json()["catalogue_size"] == 2
+        assert publish(db, replacement) == {"inserted": 0, "refreshed": 2}
+    assert client.get("/api/health").json()["catalogue_size"] == len(MOVIES) + 1
     state = client.get("/api/state", headers=headers).json()
-    assert state["catalogue_size"] == 2 and "Sci-Fi" in state["genres"]
+    assert state["catalogue_size"] == len(MOVIES) + 1 and "Sci-Fi" in state["genres"]
     assert state["votes"] == [{"movie": MOVIES[0], "action": "like"}]
     movies = client.get("/api/recommendations", headers=headers).json()
-    assert [m["id"] for m in movies] == [2, 200]
-    assert movies[0]["title"] == "New title" and movies[0]["genres"] == ["Sci-Fi"]
+    assert {m["id"] for m in movies} == {2, 3, 4, 5, 194, 200}
+    updated = next(m for m in movies if m["id"] == 2)
+    assert updated["title"] == "New title" and updated["genres"] == ["Sci-Fi"]
     assert client.post("/api/undo", headers=headers).json() == {"movie_id": 1}
-    assert len(client.get("/api/recommendations", headers=headers).json()) == 2
+    assert len(client.get("/api/recommendations", headers=headers).json()) == len(MOVIES) + 1
 
 
 def test_rank_then_limit_and_undo_respects_filters(client, db_sessions):

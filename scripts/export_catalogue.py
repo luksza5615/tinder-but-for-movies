@@ -55,7 +55,11 @@ def inserts(model, rows):
 def export_catalogue(source: Path, output: Path):
     if output.suffix.lower() != ".sql" or output.resolve() == source.resolve():
         raise ValueError("Choose a separate .sql output file.")
-    genres, movies, links = read_catalogue(source)
+    return write_catalogue_sql(output, *read_catalogue(source))
+
+
+def write_catalogue_sql(output: Path, genres, movies, links):
+    """Write either SQLite rows or a freshly downloaded batch as PostgreSQL SQL."""
     parts = [
         f"-- Frame: {len(movies)} active movies, {len(genres)} genres, {len(links)} links.",
         "-- Run the entire file in the same PostgreSQL database and schema as Frame.",
