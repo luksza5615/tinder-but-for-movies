@@ -399,7 +399,7 @@ function Frame({ userId, email }: { userId: string; email?: string }) {
     <View style={s.detailBody}>
       {detailEntry && <View style={{ marginBottom: 15 }}><ActivityBadge entry={detailEntry} /></View>}
       <View style={s.chips}>{details.genres.map(g => <Chip key={g} text={g} />)}</View>{!!details.tagline && <Text style={s.tagline}>{details.tagline}</Text>}<Text style={s.overview}>{details.overview}</Text>{!!details.director && <><Text style={s.detailLabel}>DIRECTOR</Text><Text style={s.detailValue}>{details.director}</Text></>}{!!details.cast && <><Text style={s.detailLabel}>STARRING</Text><Text style={s.detailValue}>{details.cast}</Text></>}
-      <MovieDetailActions inWatchlist={tab === 'watchlist'} action={detailAction} busy={busy}
+      <MovieDetailActions action={detailAction} busy={busy}
         onVote={action => vote(action, details)} onUnsave={() => removeFromWatchlist(details)} />
       {!!error && <Text accessibilityRole="alert" style={{ color: C.pink, marginTop: 15 }}>{error}</Text>}
     </View>
@@ -407,24 +407,21 @@ function Frame({ userId, email }: { userId: string; email?: string }) {
   </SafeAreaView>;
 }
 
-function MovieDetailActions({ inWatchlist, action, busy, onVote, onUnsave }: {
-  inWatchlist: boolean; action?: Action; busy: boolean; onVote: (action: Action) => void; onUnsave: () => void;
+function MovieDetailActions({ action, busy, onVote, onUnsave }: {
+  action?: Action; busy: boolean; onVote: (action: Action) => void; onUnsave: () => void;
 }) {
   const { width, fontScale } = useWindowDimensions();
-  const style = inWatchlist && [s.watchlistAction, width / fontScale < 375 && s.stackedAction];
-  const choices = <>
-    {action !== 'watched' && <Button label="Seen it" icon="check" fill={inWatchlist ? '#c5acff' : undefined}
-      style={style} disabled={busy} onPress={() => onVote('watched')} />}
-    {action !== 'pass' && <Button label="Pass" icon="x" fill={inWatchlist ? '#ff8e98' : undefined}
-      style={style} disabled={busy} onPress={() => onVote('pass')} />}
-  </>;
-  return <View style={[s.row, { marginTop: 26 }, !inWatchlist && { flexWrap: 'wrap' }]}>
+  const style = [s.detailButton, width / fontScale < 375 && s.stackedAction];
+  return <View style={[s.row, { marginTop: 26 }]}>
     {action === 'like'
-      ? <Button label={inWatchlist ? 'Unsave' : 'Remove from watchlist'} icon="minus-circle"
-          primary={inWatchlist} style={style} disabled={busy} onPress={onUnsave} />
-      : <Button label={inWatchlist ? 'Save' : 'Add to watchlist'} icon="heart"
+      ? <Button label="Unsave" icon="minus-circle"
+          primary style={style} disabled={busy} onPress={onUnsave} />
+      : <Button label="Save" icon="heart"
           primary style={style} disabled={busy} onPress={() => onVote('like')} />}
-    {inWatchlist ? choices : <View style={[s.row, { flexWrap: 'wrap' }]}>{choices}</View>}
+    {action !== 'watched' && <Button label="Seen it" icon="check" fill="#c5acff"
+      style={style} disabled={busy} onPress={() => onVote('watched')} />}
+    {action !== 'pass' && <Button label="Pass" icon="x" fill="#ff8e98"
+      style={style} disabled={busy} onPress={() => onVote('pass')} />}
   </View>;
 }
 
@@ -625,7 +622,7 @@ const s = StyleSheet.create({
   mobileHeading: { marginBottom: 16, fontSize: 24, letterSpacing: -0.8 },
   button: { borderWidth: 1, borderColor: '#37383c', borderRadius: 8, paddingHorizontal: 17, paddingVertical: 13, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 9, alignSelf: 'flex-start', backgroundColor: '#1c1d20' },
   buttonText: { fontWeight: '600', fontSize: 12 },
-  watchlistAction: { flex: 1, gap: 5, paddingHorizontal: 3, minHeight: 44 },
+  detailButton: { flex: 1, gap: 5, paddingHorizontal: 3, minHeight: 44 },
   stackedAction: { flexDirection: 'column', paddingVertical: 9 },
   discovery: { alignItems: 'center' }, deck: { marginTop: 3, marginBottom: 26 }, ghostCard: { ...StyleSheet.absoluteFillObject, backgroundColor: '#22242a', borderRadius: 20, margin: 2, borderWidth: 1, borderColor: '#3a3b3b' }, movieCard: { flex: 1, borderRadius: 18, overflow: 'hidden', backgroundColor: '#3a474b', borderWidth: 1, borderColor: '#555a56', shadowColor: '#000', shadowOffset: { width: 0, height: 15 }, shadowOpacity: .3, shadowRadius: 24 }, cardTop: { flexDirection: 'row', justifyContent: 'space-between', padding: 18 }, forYouPill: { backgroundColor: '#111613cc', paddingHorizontal: 10, paddingVertical: 7, borderRadius: 6, flexDirection: 'row', alignItems: 'center', gap: 6 }, forYouText: { fontSize: 8, color: '#e7ecd9', letterSpacing: 1, fontWeight: '700' }, rating: { flexDirection: 'row', gap: 5, backgroundColor: '#101113c9', paddingHorizontal: 9, paddingVertical: 6, borderRadius: 6, alignItems: 'center' }, ratingText: { color: C.text, fontSize: 12, fontWeight: '600' }, cardBottom: { position: 'absolute', left: 24, right: 24, bottom: 19 }, cardReason: { color: '#d2dda9', fontSize: 10, marginBottom: 9 }, movieTitle: { color: '#fff', fontSize: 39, letterSpacing: -1.4, fontWeight: '700', lineHeight: 44 }, movieMeta: { color: '#d3d2cc', fontSize: 11, lineHeight: 20, marginTop: 10 }, cardDivider: { height: 1, backgroundColor: '#ffffff29', marginTop: 17, marginBottom: 10 }, cardFooter: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }, director: { color: '#b4b4b3', fontSize: 10, flex: 1 }, infoButton: { padding: 6 }, swipeStamp: { position: 'absolute', top: 100, padding: 12, borderWidth: 3, borderRadius: 5 }, stampText: { fontSize: 27, fontWeight: '900' },
   actions: { flexDirection: 'row', alignItems: 'center', gap: 22 }, actionWrap: { alignItems: 'center', gap: 9 }, actionCircle: { borderWidth: 1, borderColor: '#37383d', backgroundColor: '#1c1d21', width: 47, height: 47, borderRadius: 25, alignItems: 'center', justifyContent: 'center' }, actionLarge: { width: 63, height: 63, borderRadius: 32 }, actionLabel: { color: '#939395', fontSize: 10 },
