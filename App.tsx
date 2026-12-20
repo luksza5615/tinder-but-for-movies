@@ -239,8 +239,10 @@ function Frame({ userId, email }: { userId: string; email?: string }) {
       } else {
         await refresh();
       }
-      setToast(action === 'like' ? `${target.title} added to your watchlist` : action === 'watched' ? `${target.title} marked as watched`
-        : tab === 'watchlist' ? `${target.title} added to Passed` : 'Passed. The next great film is waiting.');
+      if (!mobile || tab !== 'discover') {
+        setToast(action === 'like' ? `${target.title} added to your watchlist` : action === 'watched' ? `${target.title} marked as watched`
+          : tab === 'watchlist' ? `${target.title} added to Passed` : 'Passed. The next great film is waiting.');
+      }
     });
   };
   const removeFromWatchlist = (target: Movie) => void perform(async () => {
@@ -408,11 +410,10 @@ function Frame({ userId, email }: { userId: string; email?: string }) {
               <PreferenceForm screen="taste" preferences={state.preferences} genres={state.genres} busy={busy} onSave={savePreferences} />
             </View>
           </>}
-          <View style={s.footer}>
-            {tab === 'taste' && <Text style={s.panelTitle}>About Frame</Text>}
+          {!mobile && <View style={s.footer}>
+            <Text style={s.smallMuted} numberOfLines={1}>This app uses data provided by</Text>
             <Image source={require('./assets/tmdb.png')} accessibilityLabel="TMDB" resizeMode="contain" style={s.tmdbLogo} />
-            <Text style={[s.smallMuted, { textAlign: 'center' }]}>This product uses the TMDB API but is not endorsed or certified by TMDB.</Text>
-          </View>
+          </View>}
         </ScrollView>
       </>}
       {!desktop && nav(true)}
@@ -628,8 +629,8 @@ function PreferenceForm(props: PreferenceFormProps) {
 }
 
 const s = StyleSheet.create({
-  footer: { marginTop: 'auto', paddingTop: 32, alignItems: 'center', gap: 8 },
-  tmdbLogo: { width: 92, height: 12 },
+  footer: { marginTop: 'auto', paddingTop: 32, flexDirection: 'row', justifyContent: 'center', alignItems: 'center', gap: 4 },
+  tmdbLogo: { width: 85, height: 11 },
   filmSearch: { flexDirection: 'row', gap: 10, marginBottom: 22 },
   iconButton: { width: 44, minHeight: 44, paddingHorizontal: 0, paddingVertical: 0, alignSelf: 'stretch' },
   searchSummary: { flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 22 },
