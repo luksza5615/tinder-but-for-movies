@@ -138,6 +138,14 @@ function Frame({ userId, email }: { userId: string; email?: string }) {
   const { width, height } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const desktop = width >= 1050;
+  const mobile = width < mobileWidth;
+  const mobileDeckHeight = Math.min(500, width * 1.35, Math.max(340, height - insets.top - insets.bottom - 370));
+  const deckSize = mobile
+    ? { width: Math.min(width - 68, 360, mobileDeckHeight * 0.86), height: mobileDeckHeight, marginBottom: 18 }
+    : {
+        width: desktop ? 400 : Math.min(width - 48, 420),
+        height: desktop ? Math.min(510, Math.max(390, height - 345)) : Math.min(460, Math.max(300, height - 510)),
+      };
   const headingStyle = [s.heading, !desktop && { fontSize: 30 }, width < mobileWidth && s.mobileHeading];
   const [tab, setTab] = useState<Tab>('discover');
   const [accessStatus, setAccessStatus] = useState<number>();
@@ -334,15 +342,32 @@ function Frame({ userId, email }: { userId: string; email?: string }) {
               <Button label="Back to picks" small disabled={busy} onPress={closeSearch} />
             </View>}
             <View style={s.discovery}>
-              <View style={[s.deck, { width: Math.min(desktop ? 400 : width - 48, 420), height: desktop ? Math.min(510, Math.max(390, height - 345)) : Math.min(460, Math.max(300, height - 510)) }]}>
+              <View style={[s.deck, deckSize]}>
                 {movie ? <><View style={[s.ghostCard, { transform: [{ rotate: '3deg' }] }]} /><View style={[s.ghostCard, { transform: [{ rotate: '-2deg' }], backgroundColor: '#272a28' }]} />
                   <Animated.View {...pan.panHandlers} style={[s.movieCard, { transform: [{ translateX: position.x }, { translateY: position.y }, { rotate: position.x.interpolate({ inputRange: [-300, 0, 300], outputRange: ['-14deg', '0deg', '14deg'] }) }] }]}>
                     <Artwork backdrop key={movie.id} movie={movie} style={StyleSheet.absoluteFill} />
                     <LinearGradient colors={['#00000022', '#00000000', '#10111344', '#101113f5']} locations={[0, .35, .52, 1]} style={StyleSheet.absoluteFill} />
-                    <View style={s.cardTop}><View style={s.forYouPill}><Icon name="zap" size={12} color={C.accent} /><Text style={s.forYouText}>{searchDeck ? 'SCREENWARD' : 'PICKED FOR YOU'}</Text></View><View style={s.rating}><Icon name="star" size={13} color={C.accent} /><Text style={s.ratingText}>{ratingText(movie)}</Text></View></View>
+                    <View style={[s.cardTop, mobile && { justifyContent: 'flex-end' }]}>
+                      {!mobile && <View style={s.forYouPill}><Icon name="zap" size={12} color={C.accent} /><Text style={s.forYouText}>{searchDeck ? 'SCREENWARD' : 'PICKED FOR YOU'}</Text></View>}
+                      <View style={s.rating}><Icon name="star" size={13} color={C.accent} /><Text style={s.ratingText}>{ratingText(movie)}</Text></View>
+                    </View>
                     <Animated.View pointerEvents="none" style={[s.swipeStamp, { left: 25, borderColor: C.accent, opacity: position.x.interpolate({ inputRange: [0, 90], outputRange: [0, 1], extrapolate: 'clamp' }), transform: [{ rotate: '-14deg' }] }]}><Text style={[s.stampText, { color: C.accent }]}>WATCH IT</Text></Animated.View>
                     <Animated.View pointerEvents="none" style={[s.swipeStamp, { right: 25, borderColor: C.pink, opacity: position.x.interpolate({ inputRange: [-90, 0], outputRange: [1, 0], extrapolate: 'clamp' }), transform: [{ rotate: '14deg' }] }]}><Text style={[s.stampText, { color: C.pink }]}>PASS</Text></Animated.View>
-                    <View style={s.cardBottom}>{!!movie.reason && <Text style={s.cardReason}><Icon name="star" size={12} color={C.accent} /> {movie.reason}</Text>}<Text style={[s.movieTitle, movie.title.length > 25 && { fontSize: 30 }]}>{movie.title}</Text><Text style={s.movieMeta}>{movieMeta(movie, true)}</Text><View style={s.cardDivider} /><View style={s.cardFooter}><Text numberOfLines={1} style={s.director}>{movie.director ? `A film by ${movie.director}` : ''}</Text><Pressable accessibilityRole="button" accessibilityLabel={`Details about ${movie.title}`} onPress={() => setDetails(movie)} style={s.infoButton}><Icon name="info" size={21} color={C.text} /></Pressable></View></View>
+                    <View style={[s.cardBottom, mobile && { left: 16, right: 16, bottom: 10 }]}>
+                      {!mobile && !!movie.reason && <Text style={s.cardReason}><Icon name="star" size={12} color={C.accent} /> {movie.reason}</Text>}
+                      <Text numberOfLines={mobile ? 3 : undefined} style={[
+                        s.movieTitle,
+                        movie.title.length > 25 && { fontSize: 30 },
+                        mobile && s.mobileMovieTitle,
+                        mobile && movie.title.length > 25 && { fontSize: 22, lineHeight: 25 },
+                      ]}>{movie.title}</Text>
+                      <Text style={[s.movieMeta, mobile && { marginTop: 4 }]}>{movieMeta(movie, true)}</Text>
+                      <View style={[s.cardDivider, mobile && { marginTop: 8, marginBottom: 4 }]} />
+                      <View style={s.cardFooter}>
+                        <Text numberOfLines={1} style={s.director}>{movie.director ? `A film by ${movie.director}` : ''}</Text>
+                        <Pressable accessibilityRole="button" accessibilityLabel={`Details about ${movie.title}`} onPress={() => setDetails(movie)} style={s.infoButton}><Icon name="info" size={21} color={C.text} /></Pressable>
+                      </View>
+                    </View>
                   </Animated.View></> : searchDeck ? <View style={s.emptyDeck}>
                     {searching ? <><ActivityIndicator size="large" color={C.accent} /><Text style={s.muted}>Searching for films…</Text></>
                       : searchDeck.error ? <><Icon name="alert-circle" size={30} color={C.pink} /><Text accessibilityRole="alert" style={s.emptySearchText}>{searchDeck.error}</Text></>
@@ -364,11 +389,11 @@ function Frame({ userId, email }: { userId: string; email?: string }) {
                     <Button label="Adjust filters" icon="sliders" style={Platform.OS === 'web' && { alignSelf: 'center' }} onPress={() => setFilters(true)} />
                   </View>}
               </View>
-              <View style={s.actions}>
-                <ActionButton icon="rotate-ccw" label="Undo" color="#bdada0" onPress={undo} disabled={busy || !state.can_undo} />
-                <ActionButton icon="x" label="Pass" color={C.pink} large onPress={() => vote('pass')} disabled={busy || !movie} />
-                <ActionButton icon="heart" label="Watch it" color={C.bg} fill={C.accent} large onPress={() => vote('like')} disabled={busy || !movie} />
-                <ActionButton icon="check" label="Seen it" color="#aebdff" onPress={() => vote('watched')} disabled={busy || !movie} />
+              <View style={[s.actions, mobile && { gap: 18 }]}>
+                <ActionButton compact={mobile} icon="rotate-ccw" label="Undo" color="#bdada0" onPress={undo} disabled={busy || !state.can_undo} />
+                <ActionButton compact={mobile} icon="x" label="Pass" color={C.pink} large onPress={() => vote('pass')} disabled={busy || !movie} />
+                <ActionButton compact={mobile} icon="heart" label="Watch it" color={C.bg} fill={C.accent} large onPress={() => vote('like')} disabled={busy || !movie} />
+                <ActionButton compact={mobile} icon="check" label="Seen it" color="#aebdff" onPress={() => vote('watched')} disabled={busy || !movie} />
               </View>
             </View>
           </>}
@@ -538,8 +563,16 @@ function Watchlist({ lists, others, filter, onFilter, search, onSearch, onDetail
   </>;
 }
 
-function ActionButton({ icon, label, color, fill, large, disabled, onPress }: { icon: IconName; label: string; color: string; fill?: string; large?: boolean; disabled?: boolean; onPress: () => void }) {
-  return <View style={s.actionWrap}><Pressable accessibilityRole="button" accessibilityLabel={label} disabled={disabled} onPress={onPress} style={({ pressed }) => [s.actionCircle, large && s.actionLarge, fill ? { backgroundColor: fill, borderColor: fill } : {}, disabled && { opacity: .3 }, pressed && !disabled && { transform: [{ scale: 1.07 }] }]}><Icon name={icon} size={large ? 28 : 20} color={color} /></Pressable><Text style={s.actionLabel}>{label}</Text></View>;
+function ActionButton({ compact, icon, label, color, fill, large, disabled, onPress }: { compact: boolean; icon: IconName; label: string; color: string; fill?: string; large?: boolean; disabled?: boolean; onPress: () => void }) {
+  const size = large ? 52 : 40;
+  const iconSize = compact ? (large ? 23 : 17) : (large ? 28 : 20);
+  return <View style={[s.actionWrap, compact && { gap: 5 }]}>
+    <Pressable hitSlop={compact ? 4 : undefined} accessibilityRole="button" accessibilityLabel={label} disabled={disabled} onPress={onPress}
+      style={({ pressed }) => [s.actionCircle, large && s.actionLarge, compact && { width: size, height: size }, fill ? { backgroundColor: fill, borderColor: fill } : {}, disabled && { opacity: .3 }, pressed && !disabled && { transform: [{ scale: 1.07 }] }]}>
+      <Icon name={icon} size={iconSize} color={color} />
+    </Pressable>
+    <Text style={s.actionLabel}>{label}</Text>
+  </View>;
 }
 
 type PreferenceFormProps = {
@@ -624,6 +657,7 @@ const s = StyleSheet.create({
   buttonText: { fontWeight: '600', fontSize: 12 },
   detailButton: { flex: 1, gap: 5, paddingHorizontal: 3, minHeight: 44 },
   stackedAction: { flexDirection: 'column', paddingVertical: 9 },
+  mobileMovieTitle: { fontSize: 26, lineHeight: 29, letterSpacing: -0.6 },
   discovery: { alignItems: 'center' }, deck: { marginTop: 3, marginBottom: 26 }, ghostCard: { ...StyleSheet.absoluteFillObject, backgroundColor: '#22242a', borderRadius: 20, margin: 2, borderWidth: 1, borderColor: '#3a3b3b' }, movieCard: { flex: 1, borderRadius: 18, overflow: 'hidden', backgroundColor: '#3a474b', borderWidth: 1, borderColor: '#555a56', shadowColor: '#000', shadowOffset: { width: 0, height: 15 }, shadowOpacity: .3, shadowRadius: 24 }, cardTop: { flexDirection: 'row', justifyContent: 'space-between', padding: 18 }, forYouPill: { backgroundColor: '#111613cc', paddingHorizontal: 10, paddingVertical: 7, borderRadius: 6, flexDirection: 'row', alignItems: 'center', gap: 6 }, forYouText: { fontSize: 8, color: '#e7ecd9', letterSpacing: 1, fontWeight: '700' }, rating: { flexDirection: 'row', gap: 5, backgroundColor: '#101113c9', paddingHorizontal: 9, paddingVertical: 6, borderRadius: 6, alignItems: 'center' }, ratingText: { color: C.text, fontSize: 12, fontWeight: '600' }, cardBottom: { position: 'absolute', left: 24, right: 24, bottom: 19 }, cardReason: { color: '#d2dda9', fontSize: 10, marginBottom: 9 }, movieTitle: { color: '#fff', fontSize: 39, letterSpacing: -1.4, fontWeight: '700', lineHeight: 44 }, movieMeta: { color: '#d3d2cc', fontSize: 11, lineHeight: 20, marginTop: 10 }, cardDivider: { height: 1, backgroundColor: '#ffffff29', marginTop: 17, marginBottom: 10 }, cardFooter: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }, director: { color: '#b4b4b3', fontSize: 10, flex: 1 }, infoButton: { padding: 6 }, swipeStamp: { position: 'absolute', top: 100, padding: 12, borderWidth: 3, borderRadius: 5 }, stampText: { fontSize: 27, fontWeight: '900' },
   actions: { flexDirection: 'row', alignItems: 'center', gap: 22 }, actionWrap: { alignItems: 'center', gap: 9 }, actionCircle: { borderWidth: 1, borderColor: '#37383d', backgroundColor: '#1c1d21', width: 47, height: 47, borderRadius: 25, alignItems: 'center', justifyContent: 'center' }, actionLarge: { width: 63, height: 63, borderRadius: 32 }, actionLabel: { color: '#939395', fontSize: 10 },
   panelTitle: { color: '#e0e0da', fontSize: 13, fontWeight: '600' }, panelDescription: { color: C.muted, fontSize: 12, lineHeight: 20, marginTop: 9, marginBottom: 19 }, chips: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 }, chip: { paddingHorizontal: 12, paddingVertical: 9, borderWidth: 1, borderColor: '#37383c', borderRadius: 7, flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: '#1f2124' }, chipSelected: { borderColor: '#626f3b', backgroundColor: '#2a301f' }, chipText: { color: '#bfc0bd', fontSize: 11 },
