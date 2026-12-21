@@ -13,7 +13,7 @@ export type VodMarket = {
 
 export type Movie = {
   title_pl?: string | null; overview_pl?: string | null; tagline_pl?: string | null;
-  origin_countries?: string[]; popularity?: number; vod?: Partial<Record<string, VodMarket>>;
+  origin_countries?: string[]; popularity?: number; vote_count?: number; vod?: Partial<Record<string, VodMarket>>;
   id: number; title: string; year: number | null; rating: number; runtime: number | null;
   genres: string[]; director: string; cast: string; overview: string;
   tagline: string; poster: string; backdrop: string; color: string; reason?: string; source?: 'screenward';

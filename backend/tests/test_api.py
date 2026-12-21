@@ -29,7 +29,7 @@ SIGNER = ec.generate_private_key(ec.SECP256R1())
 GENRES = {878: "Sci-Fi", 18: "Drama", 35: "Comedy", 10749: "Romance"}
 CHECKED = datetime(2026, 12, 1, tzinfo=timezone.utc)
 MOVIES = [
-    dict(title_pl=None, overview_pl=None, tagline_pl=None, origin_countries=[],
+    dict(title_pl=None, overview_pl=None, tagline_pl=None, vote_count=10, origin_countries=[],
          popularity=100-position, vod={"PL": {"checked_at": CHECKED.isoformat(), "link": None,
                                              "source": "JustWatch", "providers": []}},
          id=key, title=f"Movie {key}", year=2020, runtime=100, rating=8.5, genres=genres,

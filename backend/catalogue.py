@@ -26,7 +26,8 @@ def movie_cards(db: Session, ids: Collection[int]) -> dict[int, dict]:
         cards[movie.id] = {
             "id": movie.id, "title": movie.title,
             "title_pl": movie.title_pl, "overview_pl": movie.overview_pl, "tagline_pl": movie.tagline_pl,
-            "popularity": movie.popularity, "origin_countries": [], "vod": {},
+            "popularity": movie.popularity, "vote_count": movie.vote_count,
+            "origin_countries": [], "vod": {},
             "year": movie.release_date.year if movie.release_date else None,
             "rating": movie.rating, "runtime": movie.runtime, "genres": [],
             "director": movie.director, "cast": movie.cast, "overview": movie.overview,

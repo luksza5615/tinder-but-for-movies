@@ -7,8 +7,9 @@ import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from 'react-native-
 import { LinearGradient } from 'expo-linear-gradient';
 import createIconSet from '@expo/vector-icons/createIconSet';
 import FeatherGlyphs from '@expo/vector-icons/build/vendor/react-native-vector-icons/glyphmaps/Feather.json';
-import { AccessError, Action, apiForUser, Movie, MovieSearch, poster, Preferences, State, WatchlistActivity } from './src/api';
+import { AccessError, Action, apiForUser, Movie, MovieSearch, poster, Preferences, State, VodMarket, WatchlistActivity } from './src/api';
 import { buildWatchlists, ListFilter, WatchlistEntry, Watchlists } from './src/watchlist';
+import { detailMeta, movieDescription, movieOrigins, movieTitles, ratingText } from './src/movieDisplay';
 import type { Session } from '@supabase/auth-js';
 import { authClient, authConfigured, restoreSignIn, signInWithGoogle, signOut } from './src/auth';
 
@@ -27,8 +28,62 @@ function movieMeta(movie: Movie, withRuntime = false) {
   return [movie.year, runtime, movie.genres.slice(0, withRuntime ? 2 : 1).join(' / ')].filter(Boolean).join('   ·   ');
 }
 
-function ratingText(movie: Movie) {
-  return movie.source === 'screenward' ? String(movie.rating) : movie.rating.toFixed(1);
+function MovieTitles({ movie, variant, mobile }: {
+  movie: Movie; variant: 'discover' | 'saved' | 'detail'; mobile?: boolean;
+}) {
+  const { primary, secondary } = movieTitles(movie);
+  const long = primary.length > 25;
+  const style = variant === 'saved' ? s.savedTitle : variant === 'detail' ? s.detailTitle : [
+    s.movieTitle, long && { fontSize: 30 }, mobile && s.mobileMovieTitle,
+    mobile && long && { fontSize: 22, lineHeight: 25 },
+  ];
+  return <>
+    <Text numberOfLines={variant === 'saved' ? 2 : mobile ? 3 : undefined} style={style}>{primary}</Text>
+    {!!secondary && <Text numberOfLines={variant === 'detail' ? undefined : 2}
+      style={variant === 'saved' ? s.savedSubtitle : s.heroSubtitle}>{secondary}</Text>}
+  </>;
+}
+
+const accessLabels = {
+  flatrate: 'Subscription', free: 'Free', ads: 'With ads', rent: 'Rent', buy: 'Buy',
+};
+
+function VodProvider({ provider }: { provider: VodMarket['providers'][number] }) {
+  const [failed, setFailed] = useState(false);
+  const access = provider.access_types.map(type => accessLabels[type]).join(' · ');
+  return <View style={s.vodProvider} accessible accessibilityLabel={`${provider.name}, ${access}`}>
+    {provider.logo_path && !failed
+      ? <Image source={{ uri: `https://image.tmdb.org/t/p/w154${provider.logo_path}` }}
+          style={s.vodLogo} resizeMode="contain" accessibilityLabel={provider.name} onError={() => setFailed(true)} />
+      : <View style={[s.vodLogo, s.vodFallback]}>
+          <Text style={s.vodCaption} numberOfLines={3}>{provider.name}</Text>
+        </View>}
+    <Text style={s.vodCaption}>{access}</Text>
+  </View>;
+}
+
+function MovieInfo({ movie }: { movie: Movie }) {
+  const { tagline, overview } = movieDescription(movie);
+  const origins = movieOrigins(movie);
+  const market = movie.vod?.PL;
+  return <>
+    <View style={s.chips}>{movie.genres.map(g => <Chip key={g} text={g} />)}</View>
+    {!!tagline && <Text style={s.tagline}>{tagline}</Text>}
+    {!!overview && <Text style={s.overview}>{overview}</Text>}
+    <Text style={s.detailLabel}>VOD IN POLAND</Text>
+    {!market ? <Text style={s.detailValue}>Availability unknown</Text>
+      : !market.providers.length ? <Text style={s.detailValue}>No offers listed</Text>
+      : <View style={s.vodGrid}>
+          {market.providers.map(provider => <VodProvider key={provider.id} provider={provider} />)}
+        </View>}
+    {market && <Text style={s.smallMuted}>Source: {market.source}</Text>}
+    {!!movie.director && <><Text style={s.detailLabel}>DIRECTOR</Text><Text style={s.detailValue}>{movie.director}</Text></>}
+    {!!movie.cast && <><Text style={s.detailLabel}>STARRING</Text><Text style={s.detailValue}>{movie.cast}</Text></>}
+    {!!origins && <>
+      <Text style={s.detailLabel}>{movie.origin_countries?.length === 1 ? 'COUNTRY OF ORIGIN' : 'COUNTRIES OF ORIGIN'}</Text>
+      <Text style={s.detailValue}>{origins}</Text>
+    </>}
+  </>;
 }
 function Icon({ name, size = 20, color = C.muted }: { name: IconName; size?: number; color?: string }) { return <Feather name={name} size={size} color={color} />; }
 function Button({ label, onPress, icon, primary = false, disabled = false, small = false, fill, style }: {
@@ -56,7 +111,7 @@ function Artwork({ movie, style, backdrop = false }: { movie: Movie; backdrop?: 
   return <View style={[{ backgroundColor: movie.color, overflow: 'hidden' }, style]}>
     {movie.poster && !failed ? <Image source={{ uri: poster(movie) }} style={StyleSheet.absoluteFill} resizeMode="cover" onError={() => setFailed(true)} /> : !backdrop && <View style={s.artFallback}>
       <Icon name="film" size={34} color="#ffffff99" />
-      <Text numberOfLines={3} style={s.fallbackTitle}>{movie.title}</Text>
+      <Text numberOfLines={3} style={s.fallbackTitle}>{movieTitles(movie).primary}</Text>
     </View>}
   </View>;
 }
@@ -357,17 +412,12 @@ function Frame({ userId, email }: { userId: string; email?: string }) {
                     <Animated.View pointerEvents="none" style={[s.swipeStamp, { right: 25, borderColor: C.pink, opacity: position.x.interpolate({ inputRange: [-90, 0], outputRange: [1, 0], extrapolate: 'clamp' }), transform: [{ rotate: '14deg' }] }]}><Text style={[s.stampText, { color: C.pink }]}>PASS</Text></Animated.View>
                     <View style={[s.cardBottom, mobile && { left: 16, right: 16, bottom: 10 }]}>
                       {!mobile && !!movie.reason && <Text style={s.cardReason}><Icon name="star" size={12} color={C.accent} /> {movie.reason}</Text>}
-                      <Text numberOfLines={mobile ? 3 : undefined} style={[
-                        s.movieTitle,
-                        movie.title.length > 25 && { fontSize: 30 },
-                        mobile && s.mobileMovieTitle,
-                        mobile && movie.title.length > 25 && { fontSize: 22, lineHeight: 25 },
-                      ]}>{movie.title}</Text>
+                      <MovieTitles movie={movie} variant="discover" mobile={mobile} />
                       <Text style={[s.movieMeta, mobile && { marginTop: 4 }]}>{movieMeta(movie, true)}</Text>
                       <View style={[s.cardDivider, mobile && { marginTop: 8, marginBottom: 4 }]} />
                       <View style={s.cardFooter}>
                         <Text numberOfLines={1} style={s.director}>{movie.director ? `A film by ${movie.director}` : ''}</Text>
-                        <Pressable accessibilityRole="button" accessibilityLabel={`Details about ${movie.title}`} onPress={() => setDetails(movie)} style={s.infoButton}><Icon name="info" size={21} color={C.text} /></Pressable>
+                        <Pressable accessibilityRole="button" accessibilityLabel={`Details about ${movieTitles(movie).primary}`} onPress={() => setDetails(movie)} style={s.infoButton}><Icon name="info" size={21} color={C.text} /></Pressable>
                       </View>
                     </View>
                   </Animated.View></> : searchDeck ? <View style={s.emptyDeck}>
@@ -421,10 +471,15 @@ function Frame({ userId, email }: { userId: string; email?: string }) {
   </View>
   {!!toast && <View pointerEvents="none" accessibilityLiveRegion="polite" style={[s.toast, !desktop && { bottom: 85 + insets.bottom }]}><Icon name="check-circle" size={18} color={C.accent} /><Text style={s.toastText}>{toast}</Text></View>}
   <Modal visible={filters} transparent animationType="fade" onRequestClose={() => setFilters(false)}><View style={s.modalBackdrop}><View style={s.modalPanel}><View style={s.modalHeader}><Text style={s.sectionTitle}>Set the scene</Text><Pressable accessibilityRole="button" accessibilityLabel="Close filters" onPress={() => setFilters(false)} style={s.closeButton}><Icon name="x" color={C.text} /></Pressable></View><ScrollView>{state && <PreferenceForm screen="discover" preferences={state.preferences} genres={state.genres} busy={busy} onSave={savePreferences} />}</ScrollView></View></View></Modal>
-  <Modal visible={!!details} transparent animationType="fade" onRequestClose={() => setDetails(null)}><View style={s.modalBackdrop}>{details && <View style={[s.modalPanel, { padding: 0 }]}><ScrollView><View style={s.detailHero}><Artwork backdrop key={details.id} movie={details} style={StyleSheet.absoluteFill} /><LinearGradient colors={['transparent', C.panel]} style={StyleSheet.absoluteFill} /><Pressable accessibilityRole="button" accessibilityLabel="Close movie details" onPress={() => setDetails(null)} style={[s.closeButton, s.detailClose]}><Icon name="x" color={C.text} /></Pressable><View style={s.detailHeroText}><Text style={s.detailTitle}>{details.title}</Text><Text style={s.movieMeta}>{[details.year, details.runtime && `${details.runtime} min`, `★ ${ratingText(details)}`].filter(Boolean).join('  ·  ')}</Text></View></View>
+  <Modal visible={!!details} transparent animationType="fade" onRequestClose={() => setDetails(null)}><View style={s.modalBackdrop}>{details && <View style={[s.modalPanel, { padding: 0 }]}><ScrollView><View style={s.detailHero}><Artwork backdrop key={details.id} movie={details} style={StyleSheet.absoluteFill} /><LinearGradient colors={['transparent', C.panel]} style={StyleSheet.absoluteFill} /><Pressable accessibilityRole="button" accessibilityLabel="Close movie details" onPress={() => setDetails(null)} style={[s.closeButton, s.detailClose]}><Icon name="x" color={C.text} /></Pressable><View style={s.detailHeroText}>
+      <MovieTitles movie={details} variant="detail" />
+      <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+        <Text style={s.movieMeta}>{detailMeta(details)}</Text>
+      </ScrollView>
+    </View></View>
     <View style={s.detailBody}>
       {detailEntry && <View style={{ marginBottom: 15 }}><ActivityBadge entry={detailEntry} /></View>}
-      <View style={s.chips}>{details.genres.map(g => <Chip key={g} text={g} />)}</View>{!!details.tagline && <Text style={s.tagline}>{details.tagline}</Text>}<Text style={s.overview}>{details.overview}</Text>{!!details.director && <><Text style={s.detailLabel}>DIRECTOR</Text><Text style={s.detailValue}>{details.director}</Text></>}{!!details.cast && <><Text style={s.detailLabel}>STARRING</Text><Text style={s.detailValue}>{details.cast}</Text></>}
+      <MovieInfo movie={details} />
       <MovieDetailActions action={detailAction} busy={busy}
         onVote={action => vote(action, details)} onUnsave={() => removeFromWatchlist(details)} />
       {!!error && <Text accessibilityRole="alert" style={{ color: C.pink, marginTop: 15 }}>{error}</Text>}
@@ -480,7 +535,8 @@ function Watchlist({ lists, others, filter, onFilter, search, onSearch, onDetail
   const query = search.trim().toLowerCase();
   const { category, scope } = filter;
   const group = lists[category];
-  const films = group[scope].filter(({ movie }) => movie.title.toLowerCase().includes(query));
+  const films = group[scope].filter(({ movie }) =>
+    movie.title.toLowerCase().includes(query) || movie.title_pl?.toLowerCase().includes(query));
   const pending = others.loading || others.failed;
   const emptyHint = {
     all: `Films you or your beloved have ${category} will appear here.`,
@@ -539,14 +595,14 @@ function Watchlist({ lists, others, filter, onFilter, search, onSearch, onDetail
     <View style={[s.movieGrid, { columnGap: width >= 1050 ? '2.5%' : width > 650 ? '3%' : '4%' }]}>
       {films.map(entry => {
         const { movie, badge } = entry;
-        return <Pressable key={movie.id} accessibilityRole="button" accessibilityLabel={`Details about ${movie.title}. ${badge}`}
+        return <Pressable key={movie.id} accessibilityRole="button" accessibilityLabel={`Details about ${movieTitles(movie).primary}. ${badge}`}
           onPress={() => onDetails(movie)} style={[s.savedMovie, { width: width >= 1050 ? '23%' : width > 650 ? '31%' : '48%' }]}>
           <View>
             <Artwork movie={movie} style={s.savedPoster} />
             <View style={s.savedRating}><Icon name="star" size={11} color={C.accent} /><Text style={s.savedRatingText}>{ratingText(movie)}</Text></View>
             <View style={s.posterBadge}><ActivityBadge entry={entry} /></View>
           </View>
-          <Text numberOfLines={2} style={s.savedTitle}>{movie.title}</Text>
+          <MovieTitles movie={movie} variant="saved" />
           <Text style={s.smallMuted}>{movieMeta(movie)}</Text>
         </Pressable>;
       })}
@@ -666,7 +722,7 @@ const s = StyleSheet.create({
   mobileNav: { flexDirection: 'row', borderTopWidth: 1, borderColor: C.line, backgroundColor: '#17181b', paddingTop: 11, paddingBottom: 12 }, mobileNavItem: { flex: 1, alignItems: 'center', gap: 5 }, mobileNavLabel: { color: C.muted, fontSize: 10 },
   toast: { position: 'absolute', bottom: 25, alignSelf: 'center', maxWidth: '90%', backgroundColor: '#292d23', borderWidth: 1, borderColor: '#4b5838', borderRadius: 12, paddingHorizontal: 20, paddingVertical: 15, flexDirection: 'row', gap: 10, alignItems: 'center', shadowColor: '#000', shadowRadius: 10, shadowOpacity: .25 }, toastText: { color: C.text, fontSize: 12, flexShrink: 1 }, errorBanner: { margin: 15, padding: 15, backgroundColor: '#3a2329', borderRadius: 8, flexDirection: 'row', alignItems: 'center', gap: 10 },
   modalBackdrop: { flex: 1, backgroundColor: '#000000b8', alignItems: 'center', justifyContent: 'center', padding: 20 }, modalPanel: { width: '100%', maxWidth: 540, maxHeight: '90%', backgroundColor: C.panel, borderRadius: 18, padding: 28, borderWidth: 1, borderColor: '#3a3b3f', overflow: 'hidden' }, modalHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 24 }, closeButton: { width: 35, height: 35, alignItems: 'center', justifyContent: 'center', borderRadius: 20, backgroundColor: '#292a2e' }, formTitle: { fontSize: 16, color: C.text, fontWeight: '500' }, formLabel: { textTransform: 'uppercase', fontSize: 9, letterSpacing: 1.5, fontWeight: '600', color: '#aaaaad', marginTop: 30, marginBottom: 13 },
-  detailHero: { height: 285, overflow: 'hidden' }, detailClose: { position: 'absolute', top: 15, right: 15 }, detailHeroText: { position: 'absolute', bottom: 14, left: 28, right: 28 }, detailTitle: { color: C.text, fontSize: 32, letterSpacing: -1, fontWeight: '700' }, detailBody: { padding: 28, paddingTop: 5 }, tagline: { color: '#c2cba9', fontStyle: 'italic', fontSize: 13, marginTop: 23, lineHeight: 21 }, overview: { color: '#b9b9bd', fontSize: 14, lineHeight: 24, marginTop: 15, marginBottom: 10 }, detailLabel: { color: '#73767a', letterSpacing: 1.5, fontSize: 9, marginTop: 20 }, detailValue: { color: '#dddcd7', marginTop: 6, fontSize: 12, lineHeight: 20 },
+  detailHero: { minHeight: 285, justifyContent: 'flex-end', paddingTop: 60, overflow: 'hidden' }, detailClose: { position: 'absolute', top: 15, right: 15 }, detailHeroText: { marginBottom: 14, marginHorizontal: 20 }, detailTitle: { color: C.text, fontSize: 32, letterSpacing: -1, fontWeight: '700' }, detailBody: { padding: 28, paddingTop: 5 }, tagline: { color: '#c2cba9', fontStyle: 'italic', fontSize: 13, marginTop: 23, lineHeight: 21 }, overview: { color: '#b9b9bd', fontSize: 14, lineHeight: 24, marginTop: 15, marginBottom: 10 }, detailLabel: { color: '#73767a', letterSpacing: 1.5, fontSize: 9, marginTop: 20 }, detailValue: { color: '#dddcd7', marginTop: 6, fontSize: 12, lineHeight: 20 },
   listTools: { gap: 14, marginBottom: 16 },
   categories: { flexDirection: 'row', borderBottomWidth: 1, borderBottomColor: C.line, marginBottom: 16 },
   category: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 4, paddingVertical: 10, paddingHorizontal: 12, borderBottomWidth: 2, borderBottomColor: 'transparent' },
@@ -688,6 +744,13 @@ const s = StyleSheet.create({
   savedRating: { position: 'absolute', top: 10, right: 10, backgroundColor: '#101113dd', padding: 6, borderRadius: 5, flexDirection: 'row', alignItems: 'center', gap: 4 },
   savedRatingText: { color: C.text, fontSize: 10 },
   savedTitle: { color: C.text, fontSize: 14, lineHeight: 20, fontWeight: '500', marginTop: 12, marginBottom: 4 },
+  vodGrid: { flexDirection: 'row', flexWrap: 'wrap', columnGap: 8, rowGap: 14, paddingVertical: 12 },
+  vodProvider: { alignItems: 'center', width: 76, gap: 6 },
+  vodLogo: { width: 54, height: 54, borderRadius: 12, backgroundColor: C.line },
+  vodFallback: { width: 76, justifyContent: 'center', paddingHorizontal: 3 },
+  vodCaption: { textAlign: 'center', color: '#d3d2cc', fontSize: 11, lineHeight: 15 },
+  heroSubtitle: { color: '#d3d2cc', fontSize: 14, lineHeight: 19, marginTop: 4 },
+  savedSubtitle: { color: '#b9b9bd', fontSize: 12, lineHeight: 16, marginBottom: 4 },
   listEmpty: { paddingVertical: 80, gap: 20, alignItems: 'center' },
   preferencesPanel: { padding: 26, marginBottom: 24, backgroundColor: C.panel, borderWidth: 1, borderColor: C.line, borderRadius: 12 },
   ratingOptions: { flexDirection: 'row', flexWrap: 'wrap', maxWidth: 560, padding: 3, borderWidth: 1, borderColor: '#37383c', borderRadius: 10, backgroundColor: C.bg },
