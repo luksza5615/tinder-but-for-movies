@@ -16,12 +16,27 @@ A movie-discovery app for a private group built with **TypeScript, React Native 
 - Google sign-in through Supabase Auth. Each approved account controls its own movie choices.
 - Discover uses a database catalogue imported from TMDB. Movie artwork loads from the TMDB image CDN with a local fallback.
 
+## Database migrations
+
+Alembic manages the SQLite and PostgreSQL schema. The API and database importer require the current revision. Windows startup and the Render start command run upgrades before starting the API. For manual startup, run migrations first. Use the same `DATABASE_URL` in every command. Omit `--env-file .env` when using shell variables only. Without a URL the target is local `frame.db`.
+
+**Before the first upgrade of an existing database**, stop writes and take a backup. Check `uv run --env-file .env alembic current`. If the database has no revision and already contains tables, compare its tables, keys, columns and indexes with [revision 001](migrations/versions/001_initial_frame_schema.py). Only for a matching legacy schema, run the following once before starting the updated service.
+
+```sh
+uv run --env-file .env alembic stamp 001
+uv run --env-file .env alembic upgrade head
+uv run --env-file .env alembic check
+```
+
+Never stamp a partial schema or an empty database. For a database containing only standalone catalogue tables, create a fresh migrated database and load the catalogue export there. For a blank database or one already managed by Alembic, use `upgrade head` directly. Migrate the destination before loading SQL exports. Downgrading from 002 to 001 discards localized fields, update timestamps, origins and VOD data. Restore a backup to recover those values.
+
 ## Run locally
 
 Requirements: Python 3.11+, uv, Node.js 22.12+ and pnpm 11. Configure Supabase and the allowed accounts in `.env` using [the sign-in guide](docs/logowanie-google.md).
 
 ```sh
 uv sync --dev
+uv run --env-file .env alembic upgrade head
 uv run --env-file .env python -m scripts.import_catalogue --limit 1000
 pnpm install
 pnpm build:web
@@ -34,9 +49,24 @@ On Windows, `scripts/start.ps1` starts the built app. `scripts/start.ps1 -Build`
 
 For frontend development, run the API in one terminal and `pnpm web` in another. Expo web uses port 8081 and connects to the API on port 8000 by default.
 
+## Refresh existing movies
+
+After [database migrations](#database-migrations), use the same environment as the API. These commands read existing TMDB IDs, including inactive films. They leave the base texts, import dates, activation status, votes and Screenward results intact.
+
+```sh
+uv run --env-file .env python -m scripts.refresh_catalogue --limit 20 --dry-run
+uv run --env-file .env python -m scripts.refresh_catalogue --missing-only
+uv run --env-file .env python -m scripts.refresh_catalogue --dynamic
+uv run --env-file .env python -m scripts.refresh_catalogue --movie-id 11
+```
+
+Without flags the command refreshes all extended fields. `--dynamic` updates popularity and Polish availability. `--missing-only` fills unchecked sections. A successful response with no translation or no offers counts as checked. Retry missing translations with a full refresh. Use `--resume` with the same options after interruption or partial failure. Each batch commits up to 20 films. A fresh run replaces the previous refresh checkpoint for that database. Run one catalogue writer at a time.
+
+Movie cards include nullable `title_pl`, `overview_pl`, `tagline_pl`, an array of `origin_countries`, TMDB `popularity` and `vod` keyed by market. A missing `vod.PL` means unchecked. Empty `vod.PL.providers` means no reported offers. Each provider lists its `access_types` (flatrate, free, ads, rent, buy). Display the JustWatch attribution when presenting [TMDB availability](https://developer.themoviedb.org/reference/movie-watch-providers). Screenward-only cards can omit these fields.
+
 ## Import the movie catalogue
 
-Set the TMDB **v3 API key** in `TMDB_API_KEY` and use the same `DATABASE_URL` as FastAPI. It defaults to local SQLite in `frame.db`. The importer creates the tables on first use. Run the import once per database, then repeat when you want fresh data. Starting the API and building Expo never trigger an import. An empty database shows an empty deck with a refresh button.
+Set the TMDB **v3 API key** in `TMDB_API_KEY` and use the same `DATABASE_URL` as FastAPI. It defaults to local SQLite in `frame.db`. Run the [database migrations](#database-migrations) before importing. Run the import once per database, then repeat when you want fresh data. Starting the API and building Expo never trigger an import. An empty database shows an empty deck with a refresh button.
 
 ```sh
 # Validate a sample without publishing or changing the checkpoint.
@@ -52,6 +82,8 @@ uv run --env-file .env python -m scripts.import_catalogue --year-from 2010 --yea
 ```
 
 [TMDB Discover](https://developer.themoviedb.org/reference/discover-movie) supplies films released by the import date, including titles marked adult. The importer excludes video entries, deduplicates TMDB IDs, and requests [movie details with credits](https://developer.themoviedb.org/reference/movie-details) for each film. Use `--language pl-PL` for Polish metadata. Genre names stay in English for saved preferences.
+
+New imports always fetch Polish translations, origins, popularity and Polish VOD regardless of discovery filters. Restart checkpoints created before this change without `--resume`.
 
 **Imports add films and refresh existing TMDB IDs.** Other films keep their status and genre associations. The limit counts refreshed IDs too. For filtered searches the importer accepts fewer matches once all pages have been checked. An empty result or failed download leaves the catalogue unchanged. Run one import per checkout at a time. Progress is kept in `.cache/tmdb-import.json` until success. Repeat the same options with `--resume` to continue. A new download replaces the checkpoint.
 
@@ -130,7 +162,7 @@ Screenward's discovery tool supports original language, year, genre, minimum rat
 
 2. Set `OPENROUTER_API_KEY` and the TMDB v3 `TMDB_API_KEY` in the backend environment or project `.env`. By default, `openrouter/free` selects an available free model that supports the search tool. To select a specific free model, set `OPENROUTER_MODEL` to its tool-capable `:free` model ID. Keep both keys server-side. [OpenRouter free models router](https://openrouter.ai/openrouter/free)
 
-3. Run `uv sync` and start the backend with `uv run uvicorn backend.main:app --env-file .env` when using a file. On Windows, `scripts/start.ps1 -Build` builds the frontend and loads the project `.env` automatically. The server starts Screenward on demand.
+3. Run `uv sync` and `uv run --env-file .env alembic upgrade head`, then start the backend with `uv run uvicorn backend.main:app --env-file .env` when using a file. On Windows, `scripts/start.ps1 -Build` builds the frontend and loads the project `.env` automatically. The server starts Screenward on demand.
 
 ## Deploy the FastAPI backend to Render
 
@@ -139,7 +171,7 @@ The Free web service builds Screenward and exports the Expo website on every dep
 For a Blueprint-managed service, sync the updated `render.yaml`. For a manually created **Python 3 Web Service**, set the command in **Settings → Build & Deploy** and deploy the commit containing the script. Leave **Root Directory** blank to use the repository root. [Render build commands](https://render.com/docs/deploys#build-command)
 
 - **Build Command** — `bash scripts/render-build.sh`
-- **Start Command** — `uv run --no-sync uvicorn backend.main:app --host 0.0.0.0 --port $PORT`
+- **Start Command** — `uv run --no-sync alembic upgrade head && uv run --no-sync uvicorn backend.main:app --host 0.0.0.0 --port $PORT`
 - **Health Check Path** — `/api/health`
 - **Runtime versions** — `PYTHON_VERSION=3.11.14` and `NODE_VERSION=24.24.0`.
 - **Secrets** — set `OPENROUTER_API_KEY` to your OpenRouter key and `TMDB_API_KEY` to your TMDB **v3 API key**. FastAPI uses the first to interpret the query and passes the second to the Screenward child. Set these in Render's environment settings.
@@ -152,10 +184,10 @@ Set the public Supabase URL and publishable key before building, and the allowed
 For an existing local catalogue, run `uv run python -m scripts.export_catalogue` on your workstation. It reads `frame.db` in read-only mode and writes `exports/frame-catalogue.sql` (excluded from Git). This step needs no TMDB access. Use `--source` and `--output` to choose other paths.
 
 1. Check that the Render service's `DATABASE_URL` points at persistent PostgreSQL. Connect your SQL client to that same database and schema with the application role. From outside Render use the [external connection details](https://render.com/docs/postgresql-creating-connecting#external-connections).
-2. Execute the entire UTF-8 file in one session, preferably before switching the web service to the new version. In an open `psql` session you can use `\set ON_ERROR_STOP on` followed by `\i 'C:/path/to/exports/frame-catalogue.sql'`. The script creates three missing catalogue tables and indexes, upserts the exported IDs and replaces only their genre associations in one transaction. Other films and member data are untouched. A failed transaction can be rolled back and retried.
-3. Deploy the linked branch on Render. FastAPI also creates missing tables on startup, so importing after deployment works too. Until the first import the deck is empty. Check the returned `active_movies` count against `GET /api/health` → `catalogue_size` and reload Discover. No restart is required after the SQL import.
+2. Execute the entire UTF-8 file in one session, preferably before switching the web service to the new version. In an open `psql` session you can use `\set ON_ERROR_STOP on` followed by `\i 'C:/path/to/exports/frame-catalogue.sql'`. The script stages active movies, genres, origins and VOD offers in temporary tables and merges them in one transaction. Run Alembic first on the target database. Other films and member data are untouched. A failed transaction can be rolled back and retried.
+3. Deploy the linked branch on Render. The startup command upgrades versioned databases before launching FastAPI. Until the first import the deck is empty. Check the returned `active_movies` count against `GET /api/health` → `catalogue_size` and reload Discover. No restart is required after the SQL import.
 
-For a new selection fetched directly from TMDB, use the [catalogue importer](#import-the-movie-catalogue) with the target database URL. That command retires films outside the new selection.
+For a new selection fetched directly from TMDB, use the [catalogue importer](#import-the-movie-catalogue) with the target database URL. Other films retain their previous status.
 
 Render's Debian runtime supplies Git, Node and npm, and makes uv available to Python services with a root `uv.lock`. The build fetches from GitHub, npm and the Python package index. The running service needs outbound HTTPS to OpenRouter and TMDB. [Render runtime tools](https://render.com/docs/native-runtimes#tools-and-utilities) · [Render uv support](https://render.com/docs/uv-version)
 
@@ -180,7 +212,7 @@ The backend defaults to `frame.db` (SQLite), which survives server restarts and 
 
 FastAPI uses the verified Supabase user ID (`sub`) to find the same profile across sessions and devices. **Pass**, **Watch it** and **Seen it** save one current choice per account and movie, including search results. **Undo** affects only that account.
 
-The importer and API use SQLAlchemy to create missing tables. The demo JSON has been removed. There is no backfill of demo cards. History entries without a matching catalogue or Screenward card are ignored.
+The importer and API check the Alembic revision before using the database. The demo JSON has been removed. There is no backfill of demo cards. History entries without a matching catalogue or Screenward card are ignored.
 
 ## Verify
 
@@ -207,7 +239,7 @@ Backend tests cover signed tokens, membership, isolation between accounts and le
 
 ## Scope and next steps
 
-Before a public release, add sharing controls for separate groups, rate limits, migrations (schema creation currently uses SQLAlchemy `create_all`), operational monitoring, and production hosting.
+Before a public release, add sharing controls for separate groups, rate limits, operational monitoring, and production hosting.
 
 Natural-language search stores Screenward results separately for watchlists. Search results do not enter Discover unless imported. The approved [TMDB logo](https://www.themoviedb.org/about/logos-attribution) and notice appear in the footer of each main tab, under About Frame on Taste. Review [TMDB licensing](https://developer.themoviedb.org/docs/faq) before commercial distribution.
 

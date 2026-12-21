@@ -19,4 +19,6 @@ if ($Build -or -not (Test-Path -LiteralPath 'dist\index.html')) {
 Write-Host 'Frame is opening its doors at http://localhost:8000. Press Ctrl+C to stop.'
 $envArgs = @()
 if (Test-Path -LiteralPath '.env') { $envArgs = @('--env-file', '.env') }
-& uv run uvicorn backend.main:app --host 127.0.0.1 --port 8000 @envArgs
+& uv run @envArgs alembic upgrade head
+if ($LASTEXITCODE -ne 0) { throw 'Database migration failed. See README.md for existing databases.' }
+& uv run @envArgs uvicorn backend.main:app --host 127.0.0.1 --port 8000

@@ -3,7 +3,17 @@ import { authClient } from './auth';
 
 declare const process: { env: { EXPO_PUBLIC_API_URL?: string } };
 
+export type VodMarket = {
+  checked_at: string; link: string | null; source: 'JustWatch';
+  providers: {
+    id: number; name: string; logo_path: string | null;
+    access_types: ('flatrate' | 'free' | 'ads' | 'rent' | 'buy')[];
+  }[];
+};
+
 export type Movie = {
+  title_pl?: string | null; overview_pl?: string | null; tagline_pl?: string | null;
+  origin_countries?: string[]; popularity?: number; vod?: Partial<Record<string, VodMarket>>;
   id: number; title: string; year: number | null; rating: number; runtime: number | null;
   genres: string[]; director: string; cast: string; overview: string;
   tagline: string; poster: string; backdrop: string; color: string; reason?: string; source?: 'screenward';

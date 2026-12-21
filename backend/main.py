@@ -12,16 +12,15 @@ from sqlalchemy.orm import Session
 
 from backend.auth import allowed_user_ids, require_member
 from backend.catalogue import catalogue_size, genre_names, movie_cards, recommend
-from backend.db import (ROOT, Base, CatalogueMovie, DiscoveredMovie, Event, Profile,
+from backend.db import (ROOT, CatalogueMovie, DiscoveredMovie, Event, Profile,
                         SessionLocal, Vote, engine, insert_for)
 from backend.movie_search import SearchError, search_movies, verify_screenward
-
-
-Base.metadata.create_all(engine)
+from backend.schema import require_current_schema
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    require_current_schema(engine)
     if os.getenv("RENDER") == "true":
         try:
             await verify_screenward()

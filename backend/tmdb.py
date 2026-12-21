@@ -1,4 +1,4 @@
-"""TMDB v3 requests and validation. Only the offline importer calls these endpoints."""
+"""TMDB v3 requests and validation. Used by the import and refresh commands."""
 import asyncio
 from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -44,11 +44,91 @@ class Credits(BaseModel):
     crew: list[Person] = Field(default_factory=list)
 
 
-class Details(BaseModel):
+class TranslationData(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    title: str | None = None
+    overview: str | None = None
+    tagline: str | None = None
+
+
+class Translation(BaseModel):
+    iso_639_1: str
+    iso_3166_1: str
+    data: TranslationData
+
+
+class Translations(BaseModel):
+    translations: list[Translation]
+
+
+class Platform(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    provider_id: int = Field(gt=0)
+    provider_name: str = Field(min_length=1)
+    logo_path: str | None = None
+
+
+ACCESS_TYPES = ("flatrate", "free", "ads", "rent", "buy")
+
+
+class Market(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    link: str | None = None
+    flatrate: list[Platform] = Field(default_factory=list)
+    free: list[Platform] = Field(default_factory=list)
+    ads: list[Platform] = Field(default_factory=list)
+    rent: list[Platform] = Field(default_factory=list)
+    buy: list[Platform] = Field(default_factory=list)
+
+
+class WatchResults(BaseModel):
+    results: dict[str, dict]
+
+
+class DynamicDetails(BaseModel):
     id: int
+    popularity: float = Field(ge=0, allow_inf_nan=False)
+    watch: WatchResults = Field(alias="watch/providers")
+
+
+class FullDetails(DynamicDetails):
+    translations: Translations
+    origin_country: list[str]
+
+    @field_validator("origin_country")
+    @classmethod
+    def validate_codes(cls, codes):
+        if any(len(c) != 2 or not c.isascii() or not c.isalpha() or not c.isupper() for c in codes):
+            raise ValueError("Invalid origin country")
+        return sorted(set(codes))
+
+
+class Details(FullDetails):
     runtime: int | None = Field(default=None, ge=0)
     tagline: str | None = None
     credits: Credits
+
+
+class Metadata(BaseModel):
+    checked_at: datetime
+    popularity: float
+    market: Market
+    polish: TranslationData | None = None
+    origins: list[str] | None = None
+
+    @classmethod
+    def from_details(cls, data: DynamicDetails):
+        try:
+            market = Market.model_validate(data.watch.results.get("PL", {}))
+        except ValidationError as error:
+            fields = ", ".join(str(e["loc"][0]) for e in error.errors() if e["loc"])
+            raise ImportFailure(f"Invalid PL availability for {data.id}: {fields}") from None
+        result = cls(checked_at=datetime.now(timezone.utc), popularity=data.popularity, market=market)
+        if isinstance(data, FullDetails):
+            result.origins = data.origin_country
+            result.polish = next((t.data for t in data.translations.translations
+                                  if t.iso_639_1 == "pl" and t.iso_3166_1 == "PL"), TranslationData())
+        return result
 
 
 class Film(BaseModel):
@@ -66,6 +146,7 @@ class Film(BaseModel):
     tagline: str
     director: str
     cast: str
+    metadata: Metadata
 
 
 class GenreInfo(BaseModel):
@@ -135,7 +216,7 @@ class TMDB:
                         except ValidationError:
                             raise ImportFailure(f"Invalid TMDB response for {path}") from None
                     reason = f"HTTP {response.status_code}"
-                    if response.status_code == 404 and schema is Details:
+                    if response.status_code == 404 and issubclass(schema, DynamicDetails):
                         return None  # The film was removed between discovery and enrichment.
                     if response.status_code != 429 and response.status_code < 500:
                         raise ImportFailure(f"TMDB {path}: {reason}. Check credentials and parameters.")
@@ -165,8 +246,17 @@ class TMDB:
             raise ImportFailure(f"TMDB returned the wrong page for page {page}.")
         return result
 
+    async def refresh(self, movie_id: int, dynamic: bool = False) -> Metadata:
+        data = await self.get(f"movie/{movie_id}", DynamicDetails if dynamic else FullDetails,
+                              append_to_response="watch/providers" if dynamic else "translations,watch/providers")
+        if data is None:
+            raise ImportFailure(f"TMDB movie {movie_id}: HTTP 404")
+        if data.id != movie_id:
+            raise ImportFailure(f"TMDB details do not match movie {movie_id}.")
+        return Metadata.from_details(data)
+
     async def enrich(self, movie: Summary) -> Film | None:
-        details = await self.get(f"movie/{movie.id}", Details, append_to_response="credits")
+        details = await self.get(f"movie/{movie.id}", Details, append_to_response="credits,translations,watch/providers")
         if details is None:
             return None
         if details.id != movie.id:
@@ -175,7 +265,8 @@ class TMDB:
         actors = sorted(details.credits.cast, key=lambda p: p.order)[:3]
         return Film(
             id=movie.id, title=movie.title, release_date=movie.release_date,
-            rating=movie.vote_average, vote_count=movie.vote_count, popularity=movie.popularity,
+            rating=movie.vote_average, vote_count=movie.vote_count, popularity=details.popularity,
+            metadata=Metadata.from_details(details),
             genre_ids=list(dict.fromkeys(movie.genre_ids)), poster_path=movie.poster_path or "",
             backdrop_path=movie.backdrop_path or "", overview=movie.overview or "",
             runtime=details.runtime or None, tagline=details.tagline or "",

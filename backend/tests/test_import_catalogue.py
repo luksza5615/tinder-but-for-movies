@@ -18,7 +18,11 @@ def summary(key):
 
 
 def details(key):
-    return {"id": key, "runtime": 0, "tagline": None, "credits": {
+    return {"id": key, "popularity": 14, "origin_country": ["PL", "DE"],
+            "translations": {"translations": [{"iso_639_1": "pl", "iso_3166_1": "PL",
+                                               "data": {"title": "Polski", "overview": "Opis"}}]},
+            "watch/providers": {"results": {"PL": {"rent": [{"provider_id": 8, "provider_name": "Example"}]}}},
+            "runtime": 0, "tagline": None, "credits": {
         "crew": [{"job": "Writer", "name": "W"}, {"job": "Director", "name": "D"}],
         "cast": [{"order": i, "name": f"Actor {i}"} for i in [3, 0, 1, 2]],
     }}
@@ -50,7 +54,7 @@ def test_discovery_parameters_retry_enrichment_and_deduplication():
             records = ([{**summary(1), "adult": True}, summary(1), {}, {**summary(3), "video": True}]
                        if page == 1 else [summary(1), summary(2)])
             return httpx.Response(200, json={"page": page, "total_pages": 2, "results": records})
-        assert params["append_to_response"] == "credits"
+        assert params["append_to_response"] == "credits,translations,watch/providers"
         return httpx.Response(200, json=details(int(path.rsplit("/", 1)[1])))
 
     data = Snapshot(limit=2, language="pl-PL", periods=[(None, date(2026, 3, 4))])
@@ -148,14 +152,14 @@ def test_dry_run_never_opens_database(monkeypatch, tmp_path):
     monkeypatch.setattr(importer, "ROOT", tmp_path)
     monkeypatch.setenv("TMDB_API_KEY", "dummy")
     monkeypatch.setattr(importer, "download", download_stub)
-    monkeypatch.setattr(importer.Base.metadata, "create_all", lambda *args: pytest.fail("database write"))
+    monkeypatch.setattr(importer, "require_current_schema", lambda *args: pytest.fail("database write"))
     monkeypatch.setattr("sys.argv", ["import_catalogue", "--limit", "3", "--dry-run"])
     importer.main()
     assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize("sql_only", [True, False])
-def test_filtered_cli_exports_only_current_batch(monkeypatch, tmp_path, sql_only):
+def test_filtered_cli_exports_only_current_batch(monkeypatch, tmp_path, sql_only, migrate):
     output = tmp_path / "exports" / "new.sql"
     local = tmp_path / "local.db"
     engine = database_engine(f"sqlite:///{local}")
@@ -193,6 +197,7 @@ def test_filtered_cli_exports_only_current_batch(monkeypatch, tmp_path, sql_only
             "--min-rating", "6.5", "--min-votes", "0", "--max-runtime", "150", "--original-language", "EN",
             "--country", "us", "--sort-by", "vote_average.desc", "--region", "pl", "--providers", "netflix"]
     if not sql_only:
+        migrate(engine)
         monkeypatch.setattr("sys.argv", args)
         importer.main()
     key = 2
@@ -200,12 +205,14 @@ def test_filtered_cli_exports_only_current_batch(monkeypatch, tmp_path, sql_only
     importer.main()
     script = output.read_text(encoding="utf-8")
     assert "Film 2" in script and "Film 1" not in script and "O''Brien" in script
+    assert "Polski" in script and "Example" in script and "catalogue_movie_vod_offers" in script
     assert "WHERE movie_id IN (2)" in script and "2021-05-01" in script
     assert not (tmp_path / ".cache/tmdb-import.json").exists()
     if sql_only:
         assert not local.exists()
     else:
         with sessions() as db:
+            assert db.get(CatalogueMovie, 2).title_pl == "Polski"
             assert db.get(CatalogueMovie, 1).active and db.get(CatalogueMovie, 2).active
     engine.dispose()
 

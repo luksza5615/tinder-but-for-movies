@@ -1,6 +1,7 @@
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -8,15 +9,15 @@ import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.schema import CreateSchema, DropSchema
 
 from backend.auth import signing_keys
-from backend.db import Base, Event, Profile, Vote, database_engine
+from backend.db import Event, Profile, Vote, database_engine
 from backend.main import app, get_db
 from backend.movie_search import SearchError
-from backend.tmdb import Film
+from backend.tmdb import Film, Market, Metadata, TranslationData
 from scripts.import_catalogue import Snapshot, publish
 
 
@@ -26,11 +27,15 @@ MEMBER_B = "041da7c3-eed0-41bd-b204-a3593431a7ef"
 SIGNER = ec.generate_private_key(ec.SECP256R1())
 
 GENRES = {878: "Sci-Fi", 18: "Drama", 35: "Comedy", 10749: "Romance"}
+CHECKED = datetime(2026, 12, 1, tzinfo=timezone.utc)
 MOVIES = [
-    dict(id=key, title=f"Movie {key}", year=2020, runtime=100, rating=8.5, genres=genres,
+    dict(title_pl=None, overview_pl=None, tagline_pl=None, origin_countries=[],
+         popularity=100-position, vod={"PL": {"checked_at": CHECKED.isoformat(), "link": None,
+                                             "source": "JustWatch", "providers": []}},
+         id=key, title=f"Movie {key}", year=2020, runtime=100, rating=8.5, genres=genres,
          overview="Test", director="", cast="", tagline="", poster="", backdrop="", color="#38464a")
-    for key, genres in [(1, ["Sci-Fi", "Drama"]), (2, ["Drama"]), (3, ["Comedy"]),
-                        (4, ["Sci-Fi"]), (5, ["Romance"]), (194, ["Romance", "Comedy"])]
+    for position, (key, genres) in enumerate([(1, ["Sci-Fi", "Drama"]), (2, ["Drama"]), (3, ["Comedy"]),
+                        (4, ["Sci-Fi"]), (5, ["Romance"]), (194, ["Romance", "Comedy"])])
 ]
 
 
@@ -38,6 +43,8 @@ def snapshot(movies=MOVIES):
     genre_ids = {name: key for key, name in GENRES.items()}
     films = {m["id"]: Film(
         id=m["id"], title=m["title"], release_date="2020-01-01", runtime=m["runtime"],
+        metadata=Metadata(checked_at=CHECKED, popularity=100-position,
+                          market=Market(), polish=TranslationData(), origins=[]),
         rating=m["rating"], popularity=100 - position, vote_count=10,
         genre_ids=[genre_ids[g] for g in m["genres"]], overview=m["overview"],
         poster_path="", backdrop_path="", director="", cast="", tagline="",
@@ -46,7 +53,7 @@ def snapshot(movies=MOVIES):
 
 
 @pytest.fixture
-def db_sessions(tmp_path):
+def db_sessions(tmp_path, migrate, monkeypatch):
     # Separate connections for concurrent requests, on either database engine.
     postgres_url = os.getenv("TEST_POSTGRES_URL")
     engine = database_engine(postgres_url or f"sqlite:///{tmp_path / 'frame.db'}")
@@ -54,9 +61,13 @@ def db_sessions(tmp_path):
         schema = f"frame_test_{uuid4().hex}"
         with engine.begin() as conn:
             conn.execute(CreateSchema(schema))
-        engine = engine.execution_options(schema_translate_map={None: schema})
+
+        @event.listens_for(engine, "begin")
+        def select_test_schema(connection):
+            connection.exec_driver_sql(f'SET LOCAL search_path TO "{schema}"')
     try:
-        Base.metadata.create_all(engine)
+        migrate(engine)
+        monkeypatch.setattr("backend.main.engine", engine)
         yield sessionmaker(engine, expire_on_commit=False)
     finally:
         if postgres_url:
@@ -426,7 +437,9 @@ def test_search_cannot_overwrite_catalogue_or_duplicate_genre_weight(client, mon
     headers = member_headers()
     client.post("/api/movies/search", headers=headers, json={"query": "film"}).raise_for_status()
     client.post("/api/votes", headers=headers, json={"movie_id": 1, "action": "like"}).raise_for_status()
-    assert client.get("/api/state", headers=headers).json()["votes"][0]["movie"] == MOVIES[0]
+    card = client.get("/api/state", headers=headers).json()["votes"][0]["movie"]
+    assert card == MOVIES[0]
+    assert card["popularity"] == 100 and card["vod"]["PL"]["providers"] == []
     deck = client.get("/api/recommendations", headers=headers).json()
     assert deck[0]["id"] == 2
     assert not next(m for m in deck if m["id"] == 3)["reason"].startswith("More")

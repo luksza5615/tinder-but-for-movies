@@ -1,10 +1,12 @@
 """Database reads shared by recommendations, watchlists and voting."""
 from collections.abc import Collection
+from datetime import timezone
 
 from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
-from backend.db import CatalogueMovie, DiscoveredMovie, Genre, MovieGenre, Profile, Vote
+from backend.db import (CatalogueMovie, DiscoveredMovie, Genre, MovieGenre, MovieOrigin,
+                        MovieVodMarket, MovieVodOffer, Profile, VodProvider, Vote)
 
 
 def catalogue_size(db: Session) -> int:
@@ -23,6 +25,8 @@ def movie_cards(db: Session, ids: Collection[int]) -> dict[int, dict]:
     for movie in db.scalars(select(CatalogueMovie).where(CatalogueMovie.id.in_(ids))):
         cards[movie.id] = {
             "id": movie.id, "title": movie.title,
+            "title_pl": movie.title_pl, "overview_pl": movie.overview_pl, "tagline_pl": movie.tagline_pl,
+            "popularity": movie.popularity, "origin_countries": [], "vod": {},
             "year": movie.release_date.year if movie.release_date else None,
             "rating": movie.rating, "runtime": movie.runtime, "genres": [],
             "director": movie.director, "cast": movie.cast, "overview": movie.overview,
@@ -30,6 +34,30 @@ def movie_cards(db: Session, ids: Collection[int]) -> dict[int, dict]:
             "backdrop": movie.backdrop_path, "color": "#38464a",
         }
     if cards:
+        origins = select(MovieOrigin).where(MovieOrigin.movie_id.in_(cards)).order_by(MovieOrigin.country_code)
+        for origin in db.scalars(origins):
+            cards[origin.movie_id]["origin_countries"].append(origin.country_code)
+        markets = select(MovieVodMarket).where(MovieVodMarket.movie_id.in_(cards))
+        for market in db.scalars(markets):
+            checked = market.checked_at
+            if checked.tzinfo is None:
+                checked = checked.replace(tzinfo=timezone.utc)
+            cards[market.movie_id]["vod"][market.market] = {
+                "checked_at": checked.isoformat(), "link": market.link,
+                "source": "JustWatch", "providers": [],
+            }
+        offers = (select(MovieVodOffer, VodProvider).join(VodProvider)
+                  .where(MovieVodOffer.movie_id.in_(cards))
+                  .order_by(VodProvider.name, VodProvider.id, MovieVodOffer.access_type))
+        for offer, provider in db.execute(offers):
+            market = cards[offer.movie_id]["vod"].get(offer.market)
+            if market is None:
+                continue
+            providers = market["providers"]
+            if not providers or providers[-1]["id"] != provider.id:
+                providers.append({"id": provider.id, "name": provider.name,
+                                  "logo_path": provider.logo_path, "access_types": []})
+            providers[-1]["access_types"].append(offer.access_type)
         genres = (select(MovieGenre.movie_id, Genre.name).join(Genre)
                   .where(MovieGenre.movie_id.in_(cards.keys())).order_by(MovieGenre.position))
         for movie_id, name in db.execute(genres):

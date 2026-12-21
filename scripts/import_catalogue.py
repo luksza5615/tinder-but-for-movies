@@ -10,11 +10,13 @@ import time
 
 import httpx
 from pydantic import BaseModel, Field, ValidationError
-from sqlalchemy import delete, insert, select
+from sqlalchemy import delete, func, insert, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from backend.db import ROOT, Base, CatalogueMovie, Genre, MovieGenre, SessionLocal, engine, insert_for
+from backend.db import ROOT, CatalogueMovie, Genre, MovieGenre, SessionLocal, engine, insert_for
+from backend.enrichment import Relationships
+from backend.schema import require_current_schema
 from backend.tmdb import Film, ImportFailure, Summary, TMDB
 from scripts.export_catalogue import write_catalogue_sql
 
@@ -79,6 +81,7 @@ class Filters(BaseModel):
 
 
 class Snapshot(BaseModel):
+    version: int = 2
     limit: int = Field(gt=0)
     language: str
     sql_only: bool = False
@@ -183,8 +186,11 @@ async def download(api: TMDB, snapshot: Snapshot, checkpoint: Path | None):
 
 def upsert(db: Session, model, rows: list[dict]):
     statement = insert_for(db, model).values(rows)
-    db.execute(statement.on_conflict_do_update(
-        index_elements=["id"], set_={key: statement.excluded[key] for key in rows[0] if key != "id"}))
+    fields = {key: statement.excluded[key] for key in rows[0] if key != "id"}
+    if model is CatalogueMovie:
+        for name in ("title_pl", "overview_pl", "tagline_pl"):
+            fields[name] = func.coalesce(fields[name], getattr(model, name))
+    db.execute(statement.on_conflict_do_update(index_elements=["id"], set_=fields))
 
 
 def catalogue_rows(snapshot: Snapshot):
@@ -193,27 +199,32 @@ def catalogue_rows(snapshot: Snapshot):
     imported_at = datetime.now(timezone.utc)
     genres = [{"id": key, "name": "Sci-Fi" if name == "Science Fiction" else name}
               for key, name in snapshot.genres.items()]
-    films = [dict(movie.model_dump(exclude={"genre_ids"}), active=True, imported_at=imported_at)
-             for movie in snapshot.films.values()]
+    relations = Relationships()
+    films = []
+    for movie in snapshot.films.values():
+        fields = movie.model_dump(exclude={"genre_ids", "metadata"})
+        fields.update(relations.collect(movie.id, movie.metadata))
+        films.append(dict(fields, active=True, imported_at=imported_at))
     links = [{"movie_id": movie.id, "genre_id": genre, "position": position}
              for movie in snapshot.films.values() for position, genre in enumerate(movie.genre_ids)]
-    return genres, films, links
+    return genres, films, links, relations
 
 
 def publish(db: Session, snapshot: Snapshot) -> dict[str, int]:
     """Merge a download in one transaction, leaving all other films untouched."""
-    genres, films, links = catalogue_rows(snapshot)
+    genres, films, links, relations = catalogue_rows(snapshot)
     upsert(db, Genre, genres)
     refreshed = 0
     # Keep multi-row statements below SQLite's traditional bind parameter limit.
-    for offset in range(0, len(films), 50):
-        batch = films[offset:offset + 50]
+    for offset in range(0, len(films), 40):
+        batch = films[offset:offset + 40]
         ids = [row["id"] for row in batch]
         refreshed += len(db.scalars(select(CatalogueMovie.id).where(CatalogueMovie.id.in_(ids))).all())
         upsert(db, CatalogueMovie, batch)
         db.execute(delete(MovieGenre).where(MovieGenre.movie_id.in_(ids)))
     if links:
         db.execute(insert(MovieGenre), links)
+    relations.save(db, list(snapshot.films))
     return {"inserted": len(films) - refreshed, "refreshed": refreshed}
 
 
@@ -225,7 +236,12 @@ async def run(args: argparse.Namespace, filters: Filters):
     if args.resume:
         if not checkpoint.is_file():
             raise ImportFailure("No unfinished import. Run without --resume.")
-        snapshot = Snapshot.model_validate_json(checkpoint.read_bytes())
+        try:
+            snapshot = Snapshot.model_validate_json(checkpoint.read_bytes())
+        except ValidationError:
+            raise ImportFailure("Invalid or outdated checkpoint. Restart without --resume.") from None
+        if "version" not in snapshot.model_fields_set or snapshot.version != 2:
+            raise ImportFailure("Outdated checkpoint. Restart without --resume.")
         if "filters" not in snapshot.model_fields_set:
             raise ImportFailure("This checkpoint predates adult-inclusive discovery. Restart without --resume.")
         if snapshot.sql_only and not (args.sql_only or args.dry_run):
@@ -235,6 +251,8 @@ async def run(args: argparse.Namespace, filters: Filters):
     else:
         snapshot = Snapshot(limit=args.limit, language=args.language, filters=filters, sql_only=args.sql_only,
                             periods=[filters.period(date.today())])
+    if not (args.dry_run or args.sql_only):
+        require_current_schema(engine)
     async with httpx.AsyncClient(timeout=20) as client:
         await download(TMDB(client, key, args.language), snapshot, None if args.dry_run else checkpoint)
     if args.dry_run:
@@ -244,7 +262,6 @@ async def run(args: argparse.Namespace, filters: Filters):
         write_catalogue_sql(args.sql, *catalogue_rows(snapshot))
         print(f"Wrote {len(snapshot.films)} films to {args.sql}")
     if not args.sql_only:
-        Base.metadata.create_all(engine)
         with SessionLocal.begin() as db:
             stats = publish(db, snapshot)
         print(f"Published {len(snapshot.films)} films ({stats['inserted']} inserted, "
@@ -301,7 +318,7 @@ def main():
     logging.getLogger("httpx").setLevel(logging.WARNING)  # v3 query strings contain the key
     try:
         asyncio.run(run(args, filters))
-    except (ImportFailure, OSError, ValueError) as error:
+    except (ImportFailure, OSError, ValueError, RuntimeError) as error:
         sys.exit(f"Import failed: {error}")
     except SQLAlchemyError as error:
         sys.exit(f"Import failed: database error ({type(error).__name__}). Check DATABASE_URL and permissions.")

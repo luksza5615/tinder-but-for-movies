@@ -3,7 +3,7 @@ from datetime import date, datetime
 import os
 from pathlib import Path
 
-from sqlalchemy import (JSON, DateTime, ForeignKey, Index, Integer, String, UniqueConstraint,
+from sqlalchemy import (JSON, DateTime, ForeignKey, ForeignKeyConstraint, Index, Integer, String, UniqueConstraint,
                         create_engine)
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -75,7 +75,45 @@ class CatalogueMovie(Base):
     poster_path: Mapped[str]
     backdrop_path: Mapped[str]
     active: Mapped[bool]
+    title_pl: Mapped[str | None]
+    overview_pl: Mapped[str | None]
+    tagline_pl: Mapped[str | None]
+    metadata_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    popularity_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     imported_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class MovieOrigin(Base):
+    __tablename__ = "catalogue_movie_origins"
+    movie_id: Mapped[int] = mapped_column(ForeignKey("catalogue_movies.id"), primary_key=True)
+    country_code: Mapped[str] = mapped_column(String(2), primary_key=True)
+
+
+class VodProvider(Base):
+    __tablename__ = "vod_providers"
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+    name: Mapped[str]
+    logo_path: Mapped[str | None]
+
+
+class MovieVodMarket(Base):
+    __tablename__ = "catalogue_movie_vod_markets"
+    movie_id: Mapped[int] = mapped_column(ForeignKey("catalogue_movies.id"), primary_key=True)
+    market: Mapped[str] = mapped_column(String(2), primary_key=True)
+    checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    link: Mapped[str | None]
+
+
+class MovieVodOffer(Base):
+    __tablename__ = "catalogue_movie_vod_offers"
+    __table_args__ = (
+        ForeignKeyConstraint(["movie_id", "market"],
+                             ["catalogue_movie_vod_markets.movie_id", "catalogue_movie_vod_markets.market"]),
+    )
+    movie_id: Mapped[int] = mapped_column(primary_key=True)
+    market: Mapped[str] = mapped_column(String(2), primary_key=True)
+    provider_id: Mapped[int] = mapped_column(ForeignKey("vod_providers.id"), primary_key=True)
+    access_type: Mapped[str] = mapped_column(String(16), primary_key=True)
 
 
 class Genre(Base):
