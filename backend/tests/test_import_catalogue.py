@@ -33,6 +33,43 @@ async def fetch(handler, snapshot, checkpoint=None):
         await download(TMDB(client, "private-key", snapshot.language), snapshot, checkpoint)
 
 
+def test_tv_import_and_refresh(tmp_path):
+    def respond(request):
+        path = request.url.path
+        if path == "/3/genre/tv/list":
+            return httpx.Response(200, json={"genres": [{"id": 18, "name": "Drama"}]})
+        if path == "/3/discover/tv":
+            assert "first_air_date.lte" in request.url.params
+            return httpx.Response(200, json={"page": 1, "total_pages": 1, "results": [
+                dict(id=1, genre_ids=[18], name="Show", first_air_date="2021-12-01",
+                     vote_average=8, vote_count=10, popularity=10)]})
+        assert path == "/3/tv/1"
+        record = dict(details(1), created_by=[{"name": "Writer"}], episode_run_time=[],
+                      last_episode_to_air={"runtime": 44}, number_of_episodes=8, number_of_seasons=1,
+                      seasons=[dict(id=2, season_number=0, episode_count=1, name="Specials", air_date="")],
+                      type="Miniseries", status="Ended", last_air_date="2022-01-01")
+        record["translations"]["translations"][0]["data"] = {"name": "Serial"}
+        return httpx.Response(200, json=record)
+
+    async def run():
+        snapshot = Snapshot(media_type="tv", language="en-US", limit=1)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            api = TMDB(client, "key", "en-US", "tv")
+            checkpoint = tmp_path / "tv.json"
+            await download(api, snapshot, checkpoint)
+            movie = Snapshot.model_validate_json(checkpoint.read_bytes()).films[1]
+            assert movie.title == "Show" and movie.release_date.year == 2021
+            assert movie.runtime == 44 and movie.director == "D"
+            assert movie.metadata.series.creators == ["Writer"]
+            assert movie.metadata.polish.title == "Serial"
+            assert movie.metadata.series.seasons[0].air_date is None
+            assert (await api.refresh(-1)).series == movie.metadata.series
+            importer.write_catalogue_sql(tmp_path / "tv.sql", *importer.catalogue_rows(snapshot))
+            assert "Specials" in (tmp_path / "tv.sql").read_text(encoding="utf-8")
+
+    asyncio.run(run())
+
+
 def test_discovery_parameters_retry_enrichment_and_deduplication():
     requests = []
 

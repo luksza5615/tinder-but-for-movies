@@ -14,10 +14,11 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.schema import CreateSchema, DropSchema
 
 from backend.auth import signing_keys
-from backend.db import Event, Profile, Vote, database_engine
+from backend.db import CatalogueMovie, Event, Profile, Season, SeriesCreator, Vote, database_engine
+from backend.enrichment import refresh_rows
 from backend.main import app, get_db
 from backend.movie_search import SearchError
-from backend.tmdb import Film, Market, Metadata, TranslationData
+from backend.tmdb import Series, Film, Market, Metadata, TranslationData
 from scripts.import_catalogue import Snapshot, publish
 
 
@@ -410,6 +411,60 @@ def test_catalogue_merge_is_atomic_and_history_stays_readable(client, db_session
     assert updated["title"] == "New title" and updated["genres"] == ["Sci-Fi"]
     assert client.post("/api/undo", headers=headers).json() == {"movie_id": 1}
     assert len(client.get("/api/recommendations", headers=headers).json()) == len(MOVIES) + 1
+
+
+def test_series_refresh_replaces_seasons_and_creators(db_sessions):
+    data = snapshot([MOVIES[0]])
+    data.media_type = "tv"
+    metadata = data.films[1].metadata
+    metadata.series = Series(
+        number_of_seasons=1, number_of_episodes=5, type="Scripted", status="Ended",
+        creators=["A", "B"], seasons=[
+            dict(id=45, season_number=1, name="Season 1", episode_count=5),
+            dict(id=46, season_number=0, name="Specials", episode_count=1),
+        ])
+    assert "series" not in CatalogueMovie.__table__.columns
+    with db_sessions.begin() as db:
+        publish(db, data)
+        assert db.get(Season, (-1, 0)).id == 46
+        assert db.get(SeriesCreator, (-1, 1)).name == "B"
+    with db_sessions.begin() as db:
+        refresh_rows(db, {-1: metadata.model_copy(update={"series": None})})
+        assert db.get(Season, (-1, 0)).id == 46
+    metadata.series.seasons.pop()
+    metadata.series.creators = ["C"]
+    with db_sessions.begin() as db:
+        refresh_rows(db, {-1: metadata})
+    with db_sessions() as db:
+        assert db.get(Season, (-1, 0)) is None
+        assert db.get(Season, (-1, 1)).id == 45
+        assert db.get(SeriesCreator, (-1, 1)) is None
+        assert db.get(SeriesCreator, (-1, 0)).name == "C"
+
+
+def test_tv_and_movie_share_tmdb_id_but_have_independent_votes(client, db_sessions):
+    data = snapshot([{**MOVIES[0], "title": "Show", "runtime": None}])
+    data.media_type = "tv"
+    series = Series(number_of_seasons=1, number_of_episodes=8, last_air_date="2025-01-02",
+                    type="Scripted", status="Returning Series", seasons=[
+                        dict(id=45, season_number=1, name="Season 1", episode_count=8, air_date=None)])
+    data.films[1].metadata.series = series
+    with db_sessions.begin() as db:
+        assert publish(db, data)["inserted"] == 1
+        series.status = "Ended"
+        assert publish(db, data)["refreshed"] == 1
+    headers = member_headers()
+    path = "/api/recommendations"
+    cards = {c["id"]: c for c in client.get(path, headers=headers).json()}
+    assert cards[1]["title"] == "Movie 1"
+    assert cards[-1]["tmdb_id"] == 1 and cards[-1]["media_type"] == "tv"
+    assert cards[-1]["series"] == series.model_dump(mode="json")
+    assert cards[-1]["genres"] == cards[1]["genres"]
+    client.post("/api/votes", headers=headers, json={"movie_id": -1, "action": "like"}).raise_for_status()
+    assert client.get("/api/state", headers=headers).json()["votes"][0]["movie"]["series"]["status"] == "Ended"
+    assert 1 in [c["id"] for c in client.get(path, headers=headers).json()]
+    assert client.post("/api/undo", headers=headers).json()["movie_id"] == -1
+    assert client.get(path, headers=headers, params={"prefer_id": -1, "limit": 1}).json()[0]["id"] == -1
 
 
 def test_rank_then_limit_and_undo_respects_filters(client, db_sessions):

@@ -9,7 +9,7 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.schema import CreateIndex, CreateTable
 
 from backend.db import (ROOT, CatalogueMovie, Genre, MovieGenre, MovieOrigin,
-                        MovieVodMarket, MovieVodOffer, VodProvider)
+                        MovieVodMarket, MovieVodOffer, Season, Series, SeriesCreator, VodProvider)
 from backend.enrichment import Relationships
 
 
@@ -26,6 +26,18 @@ def read_catalogue(source: Path):
             WHERE m.active ORDER BY g.movie_id, g.position
         """).fetchall()
         relations = Relationships()
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='series'").fetchone():
+            relations.series = db.execute(
+                "SELECT * FROM series WHERE movie_id IN (SELECT id FROM catalogue_movies WHERE active)"
+            ).fetchall()
+            relations.seasons = db.execute(
+                "SELECT * FROM seasons WHERE series_id IN (SELECT id FROM catalogue_movies WHERE active)"
+            ).fetchall()
+            relations.creators = db.execute(
+                "SELECT * FROM series_creators WHERE series_id IN (SELECT id FROM catalogue_movies WHERE active)"
+            ).fetchall()
+        elif any(row["id"] < 0 for row in movies):
+            raise ValueError("Migrate the source catalogue to revision 003 before exporting TV series.")
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='catalogue_movie_vod_markets'").fetchone():
             def active_rows(model):
                 return db.execute(f"SELECT r.* FROM {model.__tablename__} r "
@@ -108,7 +120,8 @@ def write_catalogue_sql(output: Path, genres, movies, links, relations: Relation
         "SET LOCAL lock_timeout = '10s';",
     ]
     dialect = postgresql.dialect()
-    for model in (Genre, CatalogueMovie, MovieGenre, MovieOrigin, VodProvider, MovieVodMarket, MovieVodOffer):
+    for model in (Genre, CatalogueMovie, Series, Season, SeriesCreator, MovieGenre, MovieOrigin,
+                  VodProvider, MovieVodMarket, MovieVodOffer):
         table = model.__table__
         parts.append(str(CreateTable(table, if_not_exists=True).compile(dialect=dialect)).strip() + ";")
         for index in table.indexes:
@@ -117,12 +130,23 @@ def write_catalogue_sql(output: Path, genres, movies, links, relations: Relation
     parts.extend(inserts(Genre, genres))
     for model, rows in ((CatalogueMovie, movies), (MovieOrigin, relations.origins),
                         (MovieVodMarket, relations.markets), (MovieVodOffer, relations.offers),
-                        (MovieGenre, links)):
+                        (Series, relations.series), (Season, relations.seasons),
+                        (SeriesCreator, relations.creators), (MovieGenre, links)):
         table = model.__tablename__
         parts.append(f"CREATE TEMP TABLE incoming_{table} (LIKE {table}) ON COMMIT DROP;")
         parts.extend(inserts(model, rows, temporary=True))
     parts.extend(inserts(VodProvider, list(relations.providers.values())))
     parts.append(merge_movies())
+    # Only replace TV details when this batch won the metadata timestamp comparison.
+    parts.append("""
+CREATE TEMP TABLE accepted_series ON COMMIT DROP AS
+SELECT s.* FROM incoming_series s JOIN incoming_catalogue_movies i ON i.id=s.movie_id
+JOIN catalogue_movies m ON m.id=i.id AND m.metadata_checked_at IS NOT DISTINCT FROM i.metadata_checked_at;
+DELETE FROM series WHERE movie_id IN (SELECT movie_id FROM accepted_series);
+INSERT INTO series SELECT * FROM accepted_series;
+INSERT INTO seasons SELECT * FROM incoming_seasons WHERE series_id IN (SELECT movie_id FROM accepted_series);
+INSERT INTO series_creators SELECT * FROM incoming_series_creators WHERE series_id IN (SELECT movie_id FROM accepted_series);
+""")
     # Replace only associations for the IDs in this export, preserving other films.
     ids = ", ".join(str(int(movie["id"])) for movie in movies)
     parts.append(f"""DELETE FROM catalogue_movie_genres WHERE movie_id IN ({ids})

@@ -9,7 +9,7 @@ import createIconSet from '@expo/vector-icons/createIconSet';
 import FeatherGlyphs from '@expo/vector-icons/build/vendor/react-native-vector-icons/glyphmaps/Feather.json';
 import { AccessError, Action, apiForUser, Movie, MovieSearch, poster, Preferences, State, VodMarket, WatchlistActivity } from './src/api';
 import { buildWatchlists, ListFilter, WatchlistEntry, Watchlists } from './src/watchlist';
-import { detailMeta, movieDescription, movieOrigins, movieTitles, ratingText } from './src/movieDisplay';
+import { detailMeta, movieDescription, movieOrigins, movieTitles, ratingText, seriesCounts } from './src/movieDisplay';
 import type { Session } from '@supabase/auth-js';
 import { authClient, authConfigured, restoreSignIn, signInWithGoogle, signOut } from './src/auth';
 
@@ -25,6 +25,10 @@ const mobileHeaderHeight = 60;
 
 function movieMeta(movie: Movie, withRuntime = false) {
   const runtime = withRuntime && movie.runtime ? `${Math.floor(movie.runtime / 60)}h ${movie.runtime % 60}m` : null;
+  if (movie.series) {
+    const duration = withRuntime && movie.runtime ? `${movie.runtime} min / ep` : null;
+    return ['TV', movie.year, duration, movie.genres[0]].filter(Boolean).join('   ·   ');
+  }
   return [movie.year, runtime, movie.genres.slice(0, withRuntime ? 2 : 1).join(' / ')].filter(Boolean).join('   ·   ');
 }
 
@@ -62,6 +66,32 @@ function VodProvider({ provider }: { provider: VodMarket['providers'][number] })
   </View>;
 }
 
+function SeriesInfo({ series }: { series: NonNullable<Movie['series']> }) {
+  const [expanded, setExpanded] = useState(false);
+  const hasSeasons = series.seasons.length > 0;
+  return <>
+    <Text style={s.detailLabel}>TV SERIES</Text>
+    <Text style={s.detailValue}>{[series.type, series.status].filter(Boolean).join(' · ')}</Text>
+    <Pressable disabled={!hasSeasons} accessibilityRole={hasSeasons ? 'button' : undefined}
+      accessibilityState={hasSeasons ? { expanded } : undefined}
+      onPress={() => setExpanded(value => !value)} style={s.seasonsToggle}>
+      <View style={{ flex: 1 }}>
+        <Text style={s.detailValue}>{seriesCounts(series)}</Text>
+        <Text style={s.smallMuted}>Last aired · {series.last_air_date || 'Unknown'}</Text>
+      </View>
+      {hasSeasons && <Icon name={expanded ? 'chevron-up' : 'chevron-down'} color={C.accent} />}
+    </Pressable>
+    {expanded && series.seasons.map(season => <View key={season.id} style={s.seasonRow}>
+      <Text style={s.detailValue}>{season.name || (season.season_number ? `Season ${season.season_number}` : 'Specials')}</Text>
+      <Text style={s.smallMuted}>{season.episode_count} {season.episode_count === 1 ? 'episode' : 'episodes'} · {season.air_date || 'Date unknown'}</Text>
+    </View>)}
+    {!!series.creators?.length && <>
+      <Text style={s.detailLabel}>CREATED BY</Text>
+      <Text style={s.detailValue}>{series.creators.join(', ')}</Text>
+    </>}
+  </>;
+}
+
 function MovieInfo({ movie }: { movie: Movie }) {
   const { tagline, overview } = movieDescription(movie);
   const origins = movieOrigins(movie);
@@ -70,6 +100,13 @@ function MovieInfo({ movie }: { movie: Movie }) {
     <View style={s.chips}>{movie.genres.map(g => <Chip key={g} text={g} />)}</View>
     {!!tagline && <Text style={s.tagline}>{tagline}</Text>}
     {!!overview && <Text style={s.overview}>{overview}</Text>}
+    {movie.series && <SeriesInfo key={movie.id} series={movie.series} />}
+    {!!movie.director && <><Text style={s.detailLabel}>DIRECTOR</Text><Text style={s.detailValue}>{movie.director}</Text></>}
+    {!!movie.cast && <><Text style={s.detailLabel}>STARRING</Text><Text style={s.detailValue}>{movie.cast}</Text></>}
+    {!!origins && <>
+      <Text style={s.detailLabel}>{movie.origin_countries?.length === 1 ? 'COUNTRY OF ORIGIN' : 'COUNTRIES OF ORIGIN'}</Text>
+      <Text style={s.detailValue}>{origins}</Text>
+    </>}
     <Text style={s.detailLabel}>VOD IN POLAND</Text>
     {!market ? <Text style={s.detailValue}>Availability unknown</Text>
       : !market.providers.length ? <Text style={s.detailValue}>No offers listed</Text>
@@ -77,12 +114,6 @@ function MovieInfo({ movie }: { movie: Movie }) {
           {market.providers.map(provider => <VodProvider key={provider.id} provider={provider} />)}
         </View>}
     {market && <Text style={s.smallMuted}>Source: {market.source}</Text>}
-    {!!movie.director && <><Text style={s.detailLabel}>DIRECTOR</Text><Text style={s.detailValue}>{movie.director}</Text></>}
-    {!!movie.cast && <><Text style={s.detailLabel}>STARRING</Text><Text style={s.detailValue}>{movie.cast}</Text></>}
-    {!!origins && <>
-      <Text style={s.detailLabel}>{movie.origin_countries?.length === 1 ? 'COUNTRY OF ORIGIN' : 'COUNTRIES OF ORIGIN'}</Text>
-      <Text style={s.detailValue}>{origins}</Text>
-    </>}
   </>;
 }
 function Icon({ name, size = 20, color = C.muted }: { name: IconName; size?: number; color?: string }) { return <Feather name={name} size={size} color={color} />; }
@@ -294,9 +325,9 @@ function Frame({ userId, email }: { userId: string; email?: string }) {
       } else {
         await refresh();
       }
-      if (!mobile || tab !== 'discover') {
+      if (tab !== 'discover') {
         setToast(action === 'like' ? `${target.title} added to your watchlist` : action === 'watched' ? `${target.title} marked as watched`
-          : tab === 'watchlist' ? `${target.title} added to Passed` : 'Passed. The next great film is waiting.');
+          : tab === 'watchlist' ? `${target.title} added to Passed` : 'Passed. On to the next pick.');
       }
     });
   };
@@ -306,7 +337,7 @@ function Frame({ userId, email }: { userId: string; email?: string }) {
     setDetails(null);
     setToast(`${target.title} removed from your watchlist`);
   });
-  const undo = () => void perform(async () => { const result = await api.undo(); await refresh(result.movie_id); setToast('Last choice undone'); });
+  const undo = () => void perform(async () => { const result = await api.undo(); await refresh(result.movie_id); });
   const callbacks = useRef({ vote, busy }); callbacks.current = { vote, busy };
   const pan = useRef(PanResponder.create({
     onMoveShouldSetPanResponder: (_, g) => !callbacks.current.busy && Math.abs(g.dx) > 12 && Math.abs(g.dx) > Math.abs(g.dy),
@@ -376,7 +407,7 @@ function Frame({ userId, email }: { userId: string; email?: string }) {
         </Modal>
       </View>}
       {loading ? <View style={s.center}><ActivityIndicator color={C.accent} size="large" /><Text style={s.muted}>Setting the scene…</Text></View> : !state ? <View style={s.center}><Icon name={accessStatus ? "lock" : "wifi-off"} size={36} /><Text style={s.sectionTitle}>{accessStatus === 403 ? "Access pending" : accessStatus === 401 ? "Sign in again" : "Couldn't load your cinema"}</Text><Text style={[s.muted, { maxWidth: 400, textAlign: 'center' }]}>{error}</Text><Button label="Try again" primary onPress={() => void boot()} /></View> : <>
-        {!!error && <View accessibilityRole="alert" style={s.errorBanner}><Icon name="alert-circle" color={C.pink} /><Text style={[s.smallMuted, { flex: 1, color: C.pink }]}>{error}</Text><IconButton label="Reload films" icon="refresh-cw" disabled={busy} onPress={() => void perform(refresh)} /><Pressable accessibilityLabel="Dismiss error" onPress={() => setError('')}><Icon name="x" /></Pressable></View>}
+        {!!error && <View accessibilityRole="alert" style={s.errorBanner}><Icon name="alert-circle" color={C.pink} /><Text style={[s.smallMuted, { flex: 1, color: C.pink }]}>{error}</Text><IconButton label="Reload titles" icon="refresh-cw" disabled={busy} onPress={() => void perform(refresh)} /><Pressable accessibilityLabel="Dismiss error" onPress={() => setError('')}><Icon name="x" /></Pressable></View>}
         <ScrollView key={tab} keyboardShouldPersistTaps="handled" contentContainerStyle={[s.content, !desktop && { padding: 20 }]}>
           {tab === 'discover' && <>
             <Text style={headingStyle}>Find next movie<Text style={{ color: C.accent }}>.</Text></Text>
@@ -404,19 +435,21 @@ function Frame({ userId, email }: { userId: string; email?: string }) {
                   <Animated.View {...pan.panHandlers} style={[s.movieCard, { transform: [{ translateX: position.x }, { translateY: position.y }, { rotate: position.x.interpolate({ inputRange: [-300, 0, 300], outputRange: ['-14deg', '0deg', '14deg'] }) }] }]}>
                     <Artwork backdrop key={movie.id} movie={movie} style={StyleSheet.absoluteFill} />
                     <LinearGradient colors={['#00000022', '#00000000', '#10111344', '#101113f5']} locations={[0, .35, .52, 1]} style={StyleSheet.absoluteFill} />
-                    <View style={[s.cardTop, mobile && { justifyContent: 'flex-end' }]}>
-                      {!mobile && <View style={s.forYouPill}><Icon name="zap" size={12} color={C.accent} /><Text style={s.forYouText}>{searchDeck ? 'SCREENWARD' : 'PICKED FOR YOU'}</Text></View>}
+                    <View style={[s.cardTop, (mobile || !searchDeck) && { justifyContent: 'flex-end' }]}>
+                      {!mobile && searchDeck && <View style={s.forYouPill}><Icon name="zap" size={12} color={C.accent} /><Text style={s.forYouText}>SCREENWARD</Text></View>}
                       <View style={s.rating}><Icon name="star" size={13} color={C.accent} /><Text style={s.ratingText}>{ratingText(movie)}</Text></View>
                     </View>
                     <Animated.View pointerEvents="none" style={[s.swipeStamp, { left: 25, borderColor: C.accent, opacity: position.x.interpolate({ inputRange: [0, 90], outputRange: [0, 1], extrapolate: 'clamp' }), transform: [{ rotate: '-14deg' }] }]}><Text style={[s.stampText, { color: C.accent }]}>WATCH IT</Text></Animated.View>
                     <Animated.View pointerEvents="none" style={[s.swipeStamp, { right: 25, borderColor: C.pink, opacity: position.x.interpolate({ inputRange: [-90, 0], outputRange: [1, 0], extrapolate: 'clamp' }), transform: [{ rotate: '14deg' }] }]}><Text style={[s.stampText, { color: C.pink }]}>PASS</Text></Animated.View>
                     <View style={[s.cardBottom, mobile && { left: 16, right: 16, bottom: 10 }]}>
-                      {!mobile && !!movie.reason && <Text style={s.cardReason}><Icon name="star" size={12} color={C.accent} /> {movie.reason}</Text>}
                       <MovieTitles movie={movie} variant="discover" mobile={mobile} />
                       <Text style={[s.movieMeta, mobile && { marginTop: 4 }]}>{movieMeta(movie, true)}</Text>
+                      {movie.series && <Text style={s.seriesSummary}>{seriesCounts(movie.series)} · {movie.series.status}</Text>}
                       <View style={[s.cardDivider, mobile && { marginTop: 8, marginBottom: 4 }]} />
                       <View style={s.cardFooter}>
-                        <Text numberOfLines={1} style={s.director}>{movie.director ? `A film by ${movie.director}` : ''}</Text>
+                        <Text numberOfLines={1} style={s.director}>{movie.series
+                          ? (movie.series.creators?.length ? `Created by ${movie.series.creators.join(', ')}` : movie.series.type)
+                          : movie.director ? `A film by ${movie.director}` : ''}</Text>
                         <Pressable accessibilityRole="button" accessibilityLabel={`Details about ${movieTitles(movie).primary}`} onPress={() => setDetails(movie)} style={s.infoButton}><Icon name="info" size={21} color={C.text} /></Pressable>
                       </View>
                     </View>
@@ -426,17 +459,17 @@ function Frame({ userId, email }: { userId: string; email?: string }) {
                       : <><Icon name="film" size={30} color={C.accent} /><Text style={s.sectionTitle}>{searchDeck.result?.movies.length ? 'All caught up.' : 'No films found.'}</Text>
                         <Text style={s.emptySearchText}>{searchDeck.result?.movies.length ? 'You’ve already rated these films.' : 'Try a different year, genre or rating.'}</Text></>}
                   </View> : busy ? <View style={s.emptyDeck}>
-                    <ActivityIndicator accessibilityLabel="Loading films" color={C.accent} />
+                    <ActivityIndicator accessibilityLabel="Loading titles" color={C.accent} />
                   </View> : !state.catalogue_size ? <View style={s.emptyDeck}>
                     <View style={s.emptyIcon}><Icon name="film" size={35} color={C.accent} /></View>
-                    <Text style={s.sectionTitle}>No films in the catalogue yet.</Text>
+                    <Text style={s.sectionTitle}>No titles in the catalogue yet.</Text>
                     <Text style={s.emptySearchText}>Try a search or check back after the first import.</Text>
                     <Button label="Refresh catalogue" icon="refresh-cw" style={{ alignSelf: 'center' }} onPress={() => void perform(refresh)} />
                   </View> : <View style={s.emptyDeck}>
                     <View style={s.emptyIcon}><Icon name="check" size={35} color={C.accent} /></View>
                     <Text style={s.sectionTitle}>That's a wrap.</Text>
                     <Text style={s.emptySearchText}>{state.preferences.genres.length || state.preferences.min_rating > 0 || state.preferences.max_runtime < 240
-                      ? 'No more films fit these filters. Try opening up your options.'
+                      ? 'No more titles fit these filters. Try opening up your options.'
                       : 'You’ve explored this collection. Pick something from your watchlist.'}</Text>
                     <Button label="Adjust filters" icon="sliders" style={Platform.OS === 'web' && { alignSelf: 'center' }} onPress={() => setFilters(true)} />
                   </View>}
@@ -554,7 +587,7 @@ function Watchlist({ lists, others, filter, onFilter, search, onSearch, onDetail
           <TextInput accessibilityLabel="Search watchlist" placeholder="Find a film…" placeholderTextColor={C.muted}
             value={search} onChangeText={onSearch} style={s.searchInput} />
         </View>
-        <Pressable accessibilityRole="button" accessibilityLabel="Refresh your beloved’s films" disabled={others.loading}
+        <Pressable accessibilityRole="button" accessibilityLabel="Refresh your beloved’s picks" disabled={others.loading}
           onPress={others.reload} style={s.refreshButton}>
           {others.loading ? <ActivityIndicator size="small" color={C.accent} /> : <Icon name="refresh-cw" size={16} color={C.text} />}
         </Pressable>
@@ -589,7 +622,7 @@ function Watchlist({ lists, others, filter, onFilter, search, onSearch, onDetail
     </View>
     {others.failed && <View accessibilityRole="alert" style={[s.row, { marginBottom: 22 }]}>
       <Icon name="alert-circle" size={16} color={C.pink} />
-      <Text style={[s.smallMuted, { color: C.pink, flex: 1 }]}>Couldn’t load your beloved’s films.</Text>
+      <Text style={[s.smallMuted, { color: C.pink, flex: 1 }]}>Couldn’t load your beloved’s picks.</Text>
       <Button small label="Try again" onPress={others.reload} />
     </View>}
     <View style={[s.movieGrid, { columnGap: width >= 1050 ? '2.5%' : width > 650 ? '3%' : '4%' }]}>
@@ -609,7 +642,7 @@ function Watchlist({ lists, others, filter, onFilter, search, onSearch, onDetail
     </View>
     {!films.length && !pending && <View style={s.listEmpty}>
       <Icon name={query ? 'search' : 'film'} size={38} color={C.accent} />
-      <Text style={[s.sectionTitle, { textAlign: 'center' }]}>{query ? 'No films found' : 'No films here yet'}</Text>
+      <Text style={[s.sectionTitle, { textAlign: 'center' }]}>{query ? 'No titles found' : 'No titles here yet'}</Text>
       <Text style={s.emptySearchText}>{query ? 'Try another title.' : emptyHint}</Text>
       {!query && scope !== 'beloved' && (
         <View>
@@ -678,7 +711,7 @@ function PreferenceForm(props: PreferenceFormProps) {
     {isTaste && tasteChanged && <Button label={props.busy ? 'Saving…' : 'Save preferences'} primary
       style={{ marginTop: 24 }} disabled={props.busy} onPress={() => props.onSave(draft)} />}
     {!isTaste && <View style={[s.row, { marginTop: 32, flexWrap: 'wrap' }]}>
-      <Button label={props.busy ? 'Saving…' : 'Find my films'} primary icon="arrow-right" disabled={props.busy} onPress={() => props.onSave(draft)} />
+      <Button label={props.busy ? 'Saving…' : 'Find my picks'} primary icon="arrow-right" disabled={props.busy} onPress={() => props.onSave(draft)} />
       <Button label="Clear filters" disabled={props.busy} onPress={() => setDraft({ genres: [], min_rating: 0, max_runtime: 240 })} />
     </View>}
   </View>;
@@ -686,6 +719,9 @@ function PreferenceForm(props: PreferenceFormProps) {
 
 const s = StyleSheet.create({
   footer: { marginTop: 'auto', paddingTop: 32, flexDirection: 'row', justifyContent: 'center', alignItems: 'center', gap: 4 },
+  seriesSummary: { color: C.accent, fontSize: 12, marginTop: 4, fontWeight: '600' },
+  seasonsToggle: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', minHeight: 46 },
+  seasonRow: { borderTopWidth: 1, borderTopColor: '#ffffff22', paddingVertical: 10, gap: 4 },
   tmdbLogo: { width: 85, height: 11 },
   filmSearch: { flexDirection: 'row', gap: 10, marginBottom: 22 },
   iconButton: { width: 44, minHeight: 44, paddingHorizontal: 0, paddingVertical: 0, alignSelf: 'stretch' },
@@ -715,7 +751,7 @@ const s = StyleSheet.create({
   detailButton: { flex: 1, gap: 5, paddingHorizontal: 3, minHeight: 44 },
   stackedAction: { flexDirection: 'column', paddingVertical: 9 },
   mobileMovieTitle: { fontSize: 26, lineHeight: 29, letterSpacing: -0.6 },
-  discovery: { alignItems: 'center' }, deck: { marginTop: 3, marginBottom: 26 }, ghostCard: { ...StyleSheet.absoluteFillObject, backgroundColor: '#22242a', borderRadius: 20, margin: 2, borderWidth: 1, borderColor: '#3a3b3b' }, movieCard: { flex: 1, borderRadius: 18, overflow: 'hidden', backgroundColor: '#3a474b', borderWidth: 1, borderColor: '#555a56', shadowColor: '#000', shadowOffset: { width: 0, height: 15 }, shadowOpacity: .3, shadowRadius: 24 }, cardTop: { flexDirection: 'row', justifyContent: 'space-between', padding: 18 }, forYouPill: { backgroundColor: '#111613cc', paddingHorizontal: 10, paddingVertical: 7, borderRadius: 6, flexDirection: 'row', alignItems: 'center', gap: 6 }, forYouText: { fontSize: 8, color: '#e7ecd9', letterSpacing: 1, fontWeight: '700' }, rating: { flexDirection: 'row', gap: 5, backgroundColor: '#101113c9', paddingHorizontal: 9, paddingVertical: 6, borderRadius: 6, alignItems: 'center' }, ratingText: { color: C.text, fontSize: 12, fontWeight: '600' }, cardBottom: { position: 'absolute', left: 24, right: 24, bottom: 19 }, cardReason: { color: '#d2dda9', fontSize: 10, marginBottom: 9 }, movieTitle: { color: '#fff', fontSize: 39, letterSpacing: -1.4, fontWeight: '700', lineHeight: 44 }, movieMeta: { color: '#d3d2cc', fontSize: 11, lineHeight: 20, marginTop: 10 }, cardDivider: { height: 1, backgroundColor: '#ffffff29', marginTop: 17, marginBottom: 10 }, cardFooter: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }, director: { color: '#b4b4b3', fontSize: 10, flex: 1 }, infoButton: { padding: 6 }, swipeStamp: { position: 'absolute', top: 100, padding: 12, borderWidth: 3, borderRadius: 5 }, stampText: { fontSize: 27, fontWeight: '900' },
+  discovery: { alignItems: 'center' }, deck: { marginTop: 3, marginBottom: 26 }, ghostCard: { ...StyleSheet.absoluteFillObject, backgroundColor: '#22242a', borderRadius: 20, margin: 2, borderWidth: 1, borderColor: '#3a3b3b' }, movieCard: { flex: 1, borderRadius: 18, overflow: 'hidden', backgroundColor: '#3a474b', borderWidth: 1, borderColor: '#555a56', shadowColor: '#000', shadowOffset: { width: 0, height: 15 }, shadowOpacity: .3, shadowRadius: 24 }, cardTop: { flexDirection: 'row', justifyContent: 'space-between', padding: 18 }, forYouPill: { backgroundColor: '#111613cc', paddingHorizontal: 10, paddingVertical: 7, borderRadius: 6, flexDirection: 'row', alignItems: 'center', gap: 6 }, forYouText: { fontSize: 8, color: '#e7ecd9', letterSpacing: 1, fontWeight: '700' }, rating: { flexDirection: 'row', gap: 5, backgroundColor: '#101113c9', paddingHorizontal: 9, paddingVertical: 6, borderRadius: 6, alignItems: 'center' }, ratingText: { color: C.text, fontSize: 12, fontWeight: '600' }, cardBottom: { position: 'absolute', left: 24, right: 24, bottom: 19 }, movieTitle: { color: '#fff', fontSize: 39, letterSpacing: -1.4, fontWeight: '700', lineHeight: 44 }, movieMeta: { color: '#d3d2cc', fontSize: 11, lineHeight: 20, marginTop: 10 }, cardDivider: { height: 1, backgroundColor: '#ffffff29', marginTop: 17, marginBottom: 10 }, cardFooter: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }, director: { color: '#b4b4b3', fontSize: 10, flex: 1 }, infoButton: { padding: 6 }, swipeStamp: { position: 'absolute', top: 100, padding: 12, borderWidth: 3, borderRadius: 5 }, stampText: { fontSize: 27, fontWeight: '900' },
   actions: { flexDirection: 'row', alignItems: 'center', gap: 22 }, actionWrap: { alignItems: 'center', gap: 9 }, actionCircle: { borderWidth: 1, borderColor: '#37383d', backgroundColor: '#1c1d21', width: 47, height: 47, borderRadius: 25, alignItems: 'center', justifyContent: 'center' }, actionLarge: { width: 63, height: 63, borderRadius: 32 }, actionLabel: { color: '#939395', fontSize: 10 },
   panelTitle: { color: '#e0e0da', fontSize: 13, fontWeight: '600' }, panelDescription: { color: C.muted, fontSize: 12, lineHeight: 20, marginTop: 9, marginBottom: 19 }, chips: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 }, chip: { paddingHorizontal: 12, paddingVertical: 9, borderWidth: 1, borderColor: '#37383c', borderRadius: 7, flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: '#1f2124' }, chipSelected: { borderColor: '#626f3b', backgroundColor: '#2a301f' }, chipText: { color: '#bfc0bd', fontSize: 11 },
   center: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 20, padding: 30 }, sectionTitle: { color: C.text, fontSize: 22, fontWeight: '600', letterSpacing: -.5 }, emptyDeck: { flex: 1, borderRadius: 18, borderWidth: 1, borderColor: C.line, padding: 30, alignItems: 'center', justifyContent: 'center', gap: 20, backgroundColor: C.panel }, emptyIcon: { padding: 20, borderRadius: 45, backgroundColor: '#29311d' },

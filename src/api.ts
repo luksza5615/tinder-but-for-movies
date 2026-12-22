@@ -11,7 +11,18 @@ export type VodMarket = {
   }[];
 };
 
+export type Series = {
+  creators: string[];
+  number_of_seasons: number; number_of_episodes: number;
+  last_air_date: string | null; status: string; type: string;
+  seasons: {
+    id: number; name: string; season_number: number; episode_count: number;
+    air_date: string | null; poster_path: string | null;
+  }[];
+};
+
 export type Movie = {
+  media_type?: 'movie' | 'tv'; tmdb_id?: number; series?: Series;
   title_pl?: string | null; overview_pl?: string | null; tagline_pl?: string | null;
   origin_countries?: string[]; popularity?: number; vote_count?: number; vod?: Partial<Record<string, VodMarket>>;
   id: number; title: string; year: number | null; rating: number; runtime: number | null;

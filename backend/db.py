@@ -62,6 +62,7 @@ class CatalogueMovie(Base):
     __tablename__ = "catalogue_movies"
     __table_args__ = (Index("ix_catalogue_active_popularity", "active", "popularity", "id"),)
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+    # Positive TMDB movie IDs and negated TMDB TV IDs share the voting namespace.
     title: Mapped[str]
     release_date: Mapped[date | None]
     rating: Mapped[float]
@@ -81,6 +82,34 @@ class CatalogueMovie(Base):
     metadata_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     popularity_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     imported_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class Series(Base):
+    __tablename__ = "series"
+    movie_id: Mapped[int] = mapped_column(ForeignKey("catalogue_movies.id", ondelete="CASCADE"), primary_key=True)
+    number_of_seasons: Mapped[int]
+    number_of_episodes: Mapped[int]
+    last_air_date: Mapped[date | None]
+    status: Mapped[str]
+    type: Mapped[str]
+
+
+class Season(Base):
+    __tablename__ = "seasons"
+    series_id: Mapped[int] = mapped_column(ForeignKey("series.movie_id", ondelete="CASCADE"), primary_key=True)
+    season_number: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[int]  # TMDB season ID
+    name: Mapped[str]
+    episode_count: Mapped[int]
+    air_date: Mapped[date | None]
+    poster_path: Mapped[str | None]
+
+
+class SeriesCreator(Base):
+    __tablename__ = "series_creators"
+    series_id: Mapped[int] = mapped_column(ForeignKey("series.movie_id", ondelete="CASCADE"), primary_key=True)
+    position: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str]
 
 
 class MovieOrigin(Base):

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { detailMeta, movieDescription, movieOrigins, movieTitles, ratingText } from '../src/movieDisplay.ts';
+import { detailMeta, movieDescription, movieOrigins, movieTitles, ratingText, seriesCounts } from '../src/movieDisplay.ts';
 
 test('cards and details round ratings to one decimal for both sources', () => {
   for (const source of [undefined, 'screenward']) {
@@ -9,6 +9,12 @@ test('cards and details round ratings to one decimal for both sources', () => {
       assert.equal(detailMeta({ source, rating }), '★ ' + expected);
     }
   }
+});
+
+test('TV summaries distinguish episode duration and season counts', () => {
+  const series = { number_of_seasons: 1, number_of_episodes: 8 };
+  assert.equal(seriesCounts(series), '1 season · 8 episodes');
+  assert.equal(detailMeta({ series, runtime: 44, rating: 8 }), '44 min / ep · ★ 8.0');
 });
 
 test('origin countries use English names and handle co-productions and missing data', () => {

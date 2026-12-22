@@ -1,4 +1,4 @@
-"""Merge TMDB films into Frame or generate a standalone PostgreSQL script."""
+"""Merge TMDB movies or TV series into Frame or generate a standalone PostgreSQL script."""
 import argparse
 import asyncio
 from datetime import date, datetime, timedelta, timezone
@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import sys
 import time
+from typing import Literal
 
 import httpx
 from pydantic import BaseModel, Field, ValidationError
@@ -17,12 +18,12 @@ from sqlalchemy.orm import Session
 from backend.db import ROOT, CatalogueMovie, Genre, MovieGenre, SessionLocal, engine, insert_for
 from backend.enrichment import Relationships
 from backend.schema import require_current_schema
-from backend.tmdb import Film, ImportFailure, Summary, TMDB
+from backend.tmdb import Film, ImportFailure, Summary, TMDB, TVSummary
 from scripts.export_catalogue import write_catalogue_sql
 
 
 SORTS = [f"{key}.{direction}" for key in ("popularity", "vote_average", "vote_count",
-         "primary_release_date", "revenue", "title", "original_title") for direction in ("asc", "desc")]
+         "primary_release_date", "first_air_date", "revenue", "title", "original_title") for direction in ("asc", "desc")]
 
 
 def resolve_ids(value: str, names: dict[int, str], label: str) -> str:
@@ -81,6 +82,7 @@ class Filters(BaseModel):
 
 
 class Snapshot(BaseModel):
+    media_type: Literal["movie", "tv"] = "movie"
     version: int = 2
     limit: int = Field(gt=0)
     language: str
@@ -131,6 +133,8 @@ class Snapshot(BaseModel):
 
 
 async def download(api: TMDB, snapshot: Snapshot, checkpoint: Path | None):
+    tv = snapshot.media_type == "tv"
+    schema = TVSummary if tv else Summary
     if not snapshot.genres:
         snapshot.genres = await api.genres()
     films = snapshot.films
@@ -142,7 +146,7 @@ async def download(api: TMDB, snapshot: Snapshot, checkpoint: Path | None):
         pending = {}
         for record in page.results:
             try:
-                movie = Summary.model_validate(record)
+                movie = schema.model_validate(record)
             except ValidationError:
                 snapshot.rejected += 1
                 continue
@@ -177,10 +181,10 @@ async def download(api: TMDB, snapshot: Snapshot, checkpoint: Path | None):
             snapshot.save(checkpoint)
         if failure:
             raise failure
-        print(f"Page {page.page}: {len(films)}/{snapshot.limit} films, "
+        print(f"Page {page.page}: {len(films)}/{snapshot.limit} titles, "
               f"{snapshot.duplicates} duplicates, {snapshot.rejected} rejected.", flush=True)
     if not snapshot.complete():
-        raise ImportFailure(f"Only {len(films)} of {snapshot.limit} requested films available. "
+        raise ImportFailure(f"Only {len(films)} of {snapshot.limit} requested titles available. "
                             "Choose a smaller limit or a new import.")
 
 
@@ -201,12 +205,17 @@ def catalogue_rows(snapshot: Snapshot):
               for key, name in snapshot.genres.items()]
     relations = Relationships()
     films = []
+    links = []
     for movie in snapshot.films.values():
+        if (movie.metadata.series is not None) != (snapshot.media_type == "tv"):
+            raise ImportFailure("Catalogue media type mismatch.")
         fields = movie.model_dump(exclude={"genre_ids", "metadata"})
-        fields.update(relations.collect(movie.id, movie.metadata))
+        if snapshot.media_type == "tv":
+            fields["id"] = -movie.id
+        fields.update(relations.collect(fields["id"], movie.metadata))
         films.append(dict(fields, active=True, imported_at=imported_at))
-    links = [{"movie_id": movie.id, "genre_id": genre, "position": position}
-             for movie in snapshot.films.values() for position, genre in enumerate(movie.genre_ids)]
+        links.extend({"movie_id": fields["id"], "genre_id": genre, "position": position}
+                     for position, genre in enumerate(movie.genre_ids))
     return genres, films, links, relations
 
 
@@ -224,7 +233,7 @@ def publish(db: Session, snapshot: Snapshot) -> dict[str, int]:
         db.execute(delete(MovieGenre).where(MovieGenre.movie_id.in_(ids)))
     if links:
         db.execute(insert(MovieGenre), links)
-    relations.save(db, list(snapshot.films))
+    relations.save(db, [row["id"] for row in films])
     return {"inserted": len(films) - refreshed, "refreshed": refreshed}
 
 
@@ -232,7 +241,9 @@ async def run(args: argparse.Namespace, filters: Filters):
     key = os.getenv("TMDB_API_KEY", "").strip()
     if not key:
         raise ImportFailure("Set TMDB_API_KEY to the TMDB v3 API key.")
-    checkpoint = ROOT / ".cache" / "tmdb-import.json"
+    media_type = getattr(args, "media_type", "movie")
+    filename = "tmdb-tv-import.json" if media_type == "tv" else "tmdb-import.json"
+    checkpoint = ROOT / ".cache" / filename
     if args.resume:
         if not checkpoint.is_file():
             raise ImportFailure("No unfinished import. Run without --resume.")
@@ -246,25 +257,25 @@ async def run(args: argparse.Namespace, filters: Filters):
             raise ImportFailure("This checkpoint predates adult-inclusive discovery. Restart without --resume.")
         if snapshot.sql_only and not (args.sql_only or args.dry_run):
             raise ImportFailure("Resume this SQL-only download with --sql FILE --sql-only.")
-        if (snapshot.limit, snapshot.language, snapshot.filters) != (args.limit, args.language, filters):
+        if (snapshot.media_type, snapshot.limit, snapshot.language, snapshot.filters) != (media_type, args.limit, args.language, filters):
             raise ImportFailure("Use the original --limit, --language and filters when resuming.")
     else:
-        snapshot = Snapshot(limit=args.limit, language=args.language, filters=filters, sql_only=args.sql_only,
+        snapshot = Snapshot(media_type=media_type, limit=args.limit, language=args.language, filters=filters, sql_only=args.sql_only,
                             periods=[filters.period(date.today())])
     if not (args.dry_run or args.sql_only):
         require_current_schema(engine)
     async with httpx.AsyncClient(timeout=20) as client:
-        await download(TMDB(client, key, args.language), snapshot, None if args.dry_run else checkpoint)
+        await download(TMDB(client, key, args.language, media_type), snapshot, None if args.dry_run else checkpoint)
     if args.dry_run:
-        print(f"Dry run: {len(snapshot.films)} valid films. Database unchanged.")
+        print(f"Dry run: {len(snapshot.films)} valid titles. Database unchanged.")
         return
     if args.sql:
         write_catalogue_sql(args.sql, *catalogue_rows(snapshot))
-        print(f"Wrote {len(snapshot.films)} films to {args.sql}")
+        print(f"Wrote {len(snapshot.films)} titles to {args.sql}")
     if not args.sql_only:
         with SessionLocal.begin() as db:
             stats = publish(db, snapshot)
-        print(f"Published {len(snapshot.films)} films ({stats['inserted']} inserted, "
+        print(f"Published {len(snapshot.films)} titles ({stats['inserted']} inserted, "
               f"{stats['refreshed']} refreshed).")
     try:
         checkpoint.unlink(missing_ok=True)
@@ -275,7 +286,8 @@ async def run(args: argparse.Namespace, filters: Filters):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--limit", default=1000, type=int, help="Films to fetch (cap for filtered imports, default 1000)")
+    parser.add_argument("--media-type", choices=("movie", "tv"), default="movie")
+    parser.add_argument("--limit", default=1000, type=int, help="Titles to fetch (cap for filtered imports, default 1000)")
     parser.add_argument("--language", default="en-US", help="TMDB metadata language (default en-US)")
     parser.add_argument("--dry-run", action="store_true", help="Download and validate without publishing")
     parser.add_argument("--resume", action="store_true", help="Continue the last unfinished import")
@@ -296,6 +308,11 @@ def main():
     group.add_argument("--providers", help="Provider names or TMDB IDs, requires --region")
     group.add_argument("--region", type=str.upper, help="Release and streaming market, e.g. PL")
     args = parser.parse_args()
+    sort = args.sort_by.split(".")[0]
+    if (args.media_type == "movie" and sort == "first_air_date") or (
+        args.media_type == "tv" and sort in {"primary_release_date", "revenue", "title", "original_title"}
+    ):
+        parser.error("Unsupported sort for this media type")
     if args.limit < 1:
         parser.error("--limit must be positive")
     if args.sql_only and not args.sql:

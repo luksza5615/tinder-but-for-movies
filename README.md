@@ -64,7 +64,22 @@ Without flags the command refreshes all extended fields. `--dynamic` updates pop
 
 Movie cards include nullable `title_pl`, `overview_pl`, `tagline_pl`, an array of `origin_countries`, TMDB `popularity` and `vod` keyed by market. A missing `vod.PL` means unchecked. Empty `vod.PL.providers` means no reported offers. Each provider lists its `access_types` (flatrate, free, ads, rent, buy). Display the JustWatch attribution when presenting [TMDB availability](https://developer.themoviedb.org/reference/movie-watch-providers). Screenward-only cards can omit these fields.
 
-## Import the movie catalogue
+## Import movies and TV series
+
+Use the default `--media-type movie` for films or run a separate TV import.
+
+```sh
+uv run --env-file .env alembic upgrade head
+uv run --env-file .env python -m scripts.import_catalogue --media-type tv --limit 100
+```
+
+TV imports use the first air date for year filters and support `--sort-by first_air_date.desc`. Resume with the same options and `--resume`. TV progress is saved separately in `.cache/tmdb-tv-import.json`. Full metadata refreshes update season summaries and status. Repeat the import to refresh cast and episode duration.
+
+Revision 003 stores shared fields such as rating and vote count in `catalogue_movies`. The primary key `series.movie_id` references the catalogue entry. Each row in `seasons` is identified by `(series_id, season_number)`. The `series_creators` table preserves creator order.
+
+Movies keep their positive IDs. TV entries use negated TMDB IDs for recommendations, votes, undo and watchlists. TV cards include `media_type: "tv"`, the original positive `tmdb_id`, and `series` with creators, status, type, last air date, totals and season summaries. Season zero represents specials. Totals come from TMDB. Runtime is per episode, falling back to the last aired episode when needed. Unknown runtimes are eligible with “Any length”. Screenward search remains movie-only. Downgrading to revision 002 deactivates TV titles and drops their series metadata.
+
+### Import options
 
 Set the TMDB **v3 API key** in `TMDB_API_KEY` and use the same `DATABASE_URL` as FastAPI. It defaults to local SQLite in `frame.db`. Run the [database migrations](#database-migrations) before importing. Run the import once per database, then repeat when you want fresh data. Starting the API and building Expo never trigger an import. An empty database shows an empty deck with a refresh button.
 

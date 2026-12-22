@@ -5,7 +5,7 @@ from email.utils import parsedate_to_datetime
 import time
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 
 class ImportFailure(Exception):
@@ -33,6 +33,40 @@ class Summary(BaseModel):
         return None if value == "" else value
 
 
+class TVSummary(Summary):
+    title: str = Field(min_length=1, validation_alias="name")
+    release_date: date | None = Field(default=None, validation_alias="first_air_date")
+
+
+class Season(BaseModel):
+    id: int
+    season_number: int = Field(ge=0)
+    name: str
+    episode_count: int = Field(ge=0)
+    air_date: date | None = None
+    poster_path: str | None = None
+
+    @field_validator("air_date", mode="before")
+    @classmethod
+    def empty_date(cls, value):
+        return value or None
+
+
+class Series(BaseModel):
+    creators: list[str] = Field(default_factory=list)
+    number_of_seasons: int = Field(ge=0)
+    number_of_episodes: int = Field(ge=0)
+    last_air_date: date | None = None
+    status: str
+    type: str
+    seasons: list[Season]
+
+    @field_validator("last_air_date", mode="before")
+    @classmethod
+    def empty_date(cls, value):
+        return value or None
+
+
 class Person(BaseModel):
     name: str
     job: str = ""
@@ -46,7 +80,7 @@ class Credits(BaseModel):
 
 class TranslationData(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
-    title: str | None = None
+    title: str | None = Field(default=None, validation_alias=AliasChoices("title", "name"))
     overview: str | None = None
     tagline: str | None = None
 
@@ -109,7 +143,20 @@ class Details(FullDetails):
     credits: Credits
 
 
+class TVDetails(Details, Series):
+    credits: Credits = Field(default_factory=Credits)
+    created_by: list[Person]
+    episode_run_time: list[int]
+    last_episode_to_air: dict | None = None
+
+    def series_data(self) -> Series:
+        series = Series(**{key: getattr(self, key) for key in Series.model_fields})
+        series.creators = list(dict.fromkeys(person.name for person in self.created_by))
+        return series
+
+
 class Metadata(BaseModel):
+    series: Series | None = None
     checked_at: datetime
     popularity: float
     market: Market
@@ -124,6 +171,8 @@ class Metadata(BaseModel):
             fields = ", ".join(str(e["loc"][0]) for e in error.errors() if e["loc"])
             raise ImportFailure(f"Invalid PL availability for {data.id}: {fields}") from None
         result = cls(checked_at=datetime.now(timezone.utc), popularity=data.popularity, market=market)
+        if isinstance(data, TVDetails):
+            result.series = data.series_data()
         if isinstance(data, FullDetails):
             result.origins = data.origin_country
             result.polish = next((t.data for t in data.translations.translations
@@ -185,7 +234,8 @@ def retry_delay(value: str | None, attempt: int) -> float:
 
 
 class TMDB:
-    def __init__(self, client: httpx.AsyncClient, api_key: str, language: str):
+    def __init__(self, client: httpx.AsyncClient, api_key: str, language: str, media_type: str = "movie"):
+        self.media_type = media_type
         self.client = client
         self.api_key = api_key
         self.language = language
@@ -228,40 +278,52 @@ class TMDB:
         raise ImportFailure(f"TMDB {path}: {reason} after five attempts.")
 
     async def genres(self) -> dict[int, str]:
-        result = await self.get("genre/movie/list", GenreList, language="en")
+        result = await self.get(f"genre/{self.media_type}/list", GenreList, language="en")
         return {g.id: g.name for g in result.genres}
 
     async def providers(self, region: str) -> dict[int, str]:
-        result = await self.get("watch/providers/movie", ProviderList, language="en-US", watch_region=region)
+        result = await self.get(f"watch/providers/{self.media_type}", ProviderList, language="en-US", watch_region=region)
         return {p.provider_id: p.provider_name for p in result.results}
 
     async def discover(self, page: int, start: date | None, end: date,
                        sort_by: str = "popularity.desc", **filters) -> Page:
-        dates = {"primary_release_date.lte": end.isoformat()}
+        tv = self.media_type == "tv"
+        date_key = "first_air_date" if tv else "primary_release_date"
+        dates = {f"{date_key}.lte": end.isoformat()}
+        if not tv:
+            filters["include_video"] = False
         if start:
-            dates["primary_release_date.gte"] = start.isoformat()
-        result = await self.get("discover/movie", Page, page=page, sort_by=sort_by,
-                                include_adult=True, include_video=False, **dates, **filters)
+            dates[f"{date_key}.gte"] = start.isoformat()
+        result = await self.get(f"discover/{self.media_type}", Page, page=page, sort_by=sort_by,
+                                include_adult=True, **dates, **filters)
         if result.page != page:
             raise ImportFailure(f"TMDB returned the wrong page for page {page}.")
         return result
 
     async def refresh(self, movie_id: int, dynamic: bool = False) -> Metadata:
-        data = await self.get(f"movie/{movie_id}", DynamicDetails if dynamic else FullDetails,
+        kind = "tv" if movie_id < 0 else "movie"
+        schema = DynamicDetails if dynamic else (TVDetails if movie_id < 0 else FullDetails)
+        data = await self.get(f"{kind}/{abs(movie_id)}", schema,
                               append_to_response="watch/providers" if dynamic else "translations,watch/providers")
         if data is None:
             raise ImportFailure(f"TMDB movie {movie_id}: HTTP 404")
-        if data.id != movie_id:
+        if data.id != abs(movie_id):
             raise ImportFailure(f"TMDB details do not match movie {movie_id}.")
         return Metadata.from_details(data)
 
     async def enrich(self, movie: Summary) -> Film | None:
-        details = await self.get(f"movie/{movie.id}", Details, append_to_response="credits,translations,watch/providers")
+        tv = self.media_type == "tv"
+        details = await self.get(f"{self.media_type}/{movie.id}", TVDetails if tv else Details,
+                                 append_to_response="credits,translations,watch/providers")
         if details is None:
             return None
         if details.id != movie.id:
             raise ImportFailure(f"TMDB details do not match movie {movie.id}.")
         directors = dict.fromkeys(p.name for p in details.credits.crew if p.job == "Director")
+        runtime = details.runtime
+        if isinstance(details, TVDetails):
+            runtime = next((n for n in details.episode_run_time if n > 0),
+                           (details.last_episode_to_air or {}).get("runtime"))
         actors = sorted(details.credits.cast, key=lambda p: p.order)[:3]
         return Film(
             id=movie.id, title=movie.title, release_date=movie.release_date,
@@ -269,6 +331,6 @@ class TMDB:
             metadata=Metadata.from_details(details),
             genre_ids=list(dict.fromkeys(movie.genre_ids)), poster_path=movie.poster_path or "",
             backdrop_path=movie.backdrop_path or "", overview=movie.overview or "",
-            runtime=details.runtime or None, tagline=details.tagline or "",
+            runtime=runtime or None, tagline=details.tagline or "",
             director=", ".join(directors), cast=", ".join(p.name for p in actors),
         )

@@ -5,12 +5,15 @@ from sqlalchemy import delete, insert, select
 from sqlalchemy.orm import Session
 
 from backend.db import (CatalogueMovie, MovieOrigin, MovieVodMarket, MovieVodOffer,
-                        VodProvider, insert_for)
+                        Season, Series, SeriesCreator, VodProvider, insert_for)
 from backend.tmdb import ACCESS_TYPES, Metadata
 
 
 @dataclass
 class Relationships:
+    series: list[dict] = field(default_factory=list)
+    seasons: list[dict] = field(default_factory=list)
+    creators: list[dict] = field(default_factory=list)
     origins: list[dict] = field(default_factory=list)
     providers: dict[int, dict] = field(default_factory=dict)
     markets: list[dict] = field(default_factory=list)
@@ -18,6 +21,12 @@ class Relationships:
 
     def collect(self, movie_id: int, data: Metadata, *, include_market=True) -> dict:
         fields = dict(popularity=data.popularity, popularity_checked_at=data.checked_at)
+        if data.series is not None:
+            show = data.series
+            self.series.append(dict(movie_id=movie_id, **show.model_dump(exclude={"seasons", "creators"})))
+            self.seasons.extend(dict(series_id=movie_id, **s.model_dump()) for s in show.seasons)
+            self.creators.extend(dict(series_id=movie_id, position=i, name=name)
+                                 for i, name in enumerate(show.creators))
         if data.polish is not None:
             fields.update(metadata_checked_at=data.checked_at,
                           title_pl=data.polish.title or None, overview_pl=data.polish.overview or None,
@@ -39,6 +48,17 @@ class Relationships:
         return fields
 
     def save(self, db: Session, origin_ids: list[int]):
+        if self.series:
+            stmt = insert_for(db, Series)
+            db.execute(stmt.on_conflict_do_update(index_elements=["movie_id"], set_={
+                key: stmt.excluded[key] for key in self.series[0] if key != "movie_id"
+            }), self.series)
+            for model, rows in ((Season, self.seasons), (SeriesCreator, self.creators)):
+                for offset in range(0, len(self.series), 500):
+                    ids = [row["movie_id"] for row in self.series[offset:offset + 500]]
+                    db.execute(delete(model).where(model.series_id.in_(ids)))
+                if rows:
+                    db.execute(insert(model), rows)
         if origin_ids:
             for offset in range(0, len(origin_ids), 500):
                 db.execute(delete(MovieOrigin).where(MovieOrigin.movie_id.in_(origin_ids[offset:offset + 500])))
@@ -75,7 +95,7 @@ def refresh_rows(db: Session, results: dict[int, Metadata], missing_only=False) 
     for movie in movies:
         data = results[movie.id]
         if missing_only and movie.metadata_checked_at is not None:
-            data = data.model_copy(update={"polish": None, "origins": None})
+            data = data.model_copy(update={"polish": None, "origins": None, "series": None})
         fields = relations.collect(movie.id, data, include_market=movie.id not in checked_markets)
         if missing_only and movie.popularity_checked_at is not None:
             del fields["popularity"], fields["popularity_checked_at"]

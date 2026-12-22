@@ -6,7 +6,7 @@ from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from backend.db import (CatalogueMovie, DiscoveredMovie, Genre, MovieGenre, MovieOrigin,
-                        MovieVodMarket, MovieVodOffer, Profile, VodProvider, Vote)
+                        MovieVodMarket, MovieVodOffer, Profile, Season, Series, SeriesCreator, VodProvider, Vote)
 
 
 def catalogue_size(db: Session) -> int:
@@ -34,6 +34,24 @@ def movie_cards(db: Session, ids: Collection[int]) -> dict[int, dict]:
             "tagline": movie.tagline, "poster": movie.poster_path,
             "backdrop": movie.backdrop_path, "color": "#38464a",
         }
+    tv_ids = [key for key in cards if key < 0]
+    if tv_ids:
+        for show in db.scalars(select(Series).where(Series.movie_id.in_(tv_ids))):
+            cards[show.movie_id].update(media_type="tv", tmdb_id=-show.movie_id, series={
+                "number_of_seasons": show.number_of_seasons, "number_of_episodes": show.number_of_episodes,
+                "last_air_date": show.last_air_date.isoformat() if show.last_air_date else None,
+                "status": show.status, "type": show.type, "seasons": [], "creators": [],
+            })
+        creators = select(SeriesCreator).where(SeriesCreator.series_id.in_(tv_ids)).order_by(SeriesCreator.position)
+        for creator in db.scalars(creators):
+            cards[creator.series_id]["series"]["creators"].append(creator.name)
+        seasons = select(Season).where(Season.series_id.in_(tv_ids)).order_by(Season.season_number)
+        for season in db.scalars(seasons):
+            cards[season.series_id]["series"]["seasons"].append({
+                "id": season.id, "season_number": season.season_number, "name": season.name,
+                "episode_count": season.episode_count, "poster_path": season.poster_path,
+                "air_date": season.air_date.isoformat() if season.air_date else None,
+            })
     if cards:
         origins = select(MovieOrigin).where(MovieOrigin.movie_id.in_(cards)).order_by(MovieOrigin.country_code)
         for origin in db.scalars(origins):
@@ -95,7 +113,8 @@ def recommend(db: Session, profile: Profile, limit: int, prefer_id: int | None) 
     query = select(CatalogueMovie.id).where(
         CatalogueMovie.active, ~seen.exists(),
         CatalogueMovie.rating >= prefs["min_rating"],
-        CatalogueMovie.runtime <= prefs["max_runtime"],
+        (CatalogueMovie.runtime <= prefs["max_runtime"]) |
+        ((CatalogueMovie.id < 0) & CatalogueMovie.runtime.is_(None) & (prefs["max_runtime"] == 240)),
     )
     if prefs["genres"]:
         matches = (select(MovieGenre.movie_id).join(Genre)
@@ -119,6 +138,6 @@ def recommend(db: Session, profile: Profile, limit: int, prefer_id: int | None) 
         selected = next((g for g in movie["genres"] if g in prefs["genres"]), None)
         reason = (f"More {favourite.lower()} to fall for" if favourite else
                   f"For your love of {selected.lower()}" if selected else
-                  "A little movie magic, picked for you")
+                  "A series picked for you" if movie_id < 0 else "A little movie magic, picked for you")
         result.append({**movie, "reason": reason})
     return result

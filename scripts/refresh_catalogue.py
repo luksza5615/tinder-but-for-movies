@@ -106,8 +106,8 @@ def main():
     parser.add_argument("--movie-id", type=int)
     parser.add_argument("--limit", type=int)
     args = parser.parse_args()
-    if any(n is not None and n <= 0 for n in (args.limit, args.movie_id)):
-        parser.error("Use positive IDs and limits.")
+    if args.movie_id == 0 or (args.limit is not None and args.limit <= 0):
+        parser.error("Use a nonzero catalogue ID and a positive limit.")
     logging.getLogger("httpx").setLevel(logging.WARNING)
     try:
         asyncio.run(run(args))

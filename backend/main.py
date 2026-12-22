@@ -147,7 +147,7 @@ def preferences(value: Preferences, profile: Profile = Depends(lock_profile), db
 
 
 @app.get("/api/recommendations")
-def recommendations(limit: int = Query(20, ge=1, le=50), prefer_id: int | None = Query(None, gt=0),
+def recommendations(limit: int = Query(20, ge=1, le=50), prefer_id: int | None = Query(None, ge=-2147483647, le=2147483647),
                     profile: Profile = Depends(get_profile), db: Session = Depends(get_db)):
     return recommend(db, profile, limit, prefer_id)
 
