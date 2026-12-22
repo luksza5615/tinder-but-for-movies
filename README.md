@@ -10,7 +10,8 @@ A movie-discovery app for a private group built with **TypeScript, React Native 
 - Watchlist combines saved, watched and passed films across approved accounts. Preferences and undo history stay private.
 - Genre, runtime, and rating filters with empty-state recovery.
 - Natural-language movie search in Discover, with swipeable Screenward results and persistent watchlist actions.
-- Recommendations learn genre affinity from likes and passes. Watched does not imply liked.
+- Discover ranks unvoted titles by popularity, release year and rating, all descending. Likes and passes personalize recommendation descriptions.
+- Taste sets the defaults for Discover. Choose **Filters** and then **Search** for temporary changes. Reloading the app restores Taste. A title must match every active group and any selection within each group. VOD includes all access types in Poland.
 - Movie detail sheets with synopsis, director, cast, and watchlist actions.
 - Responsive desktop layout and mobile bottom navigation.
 - Google sign-in through Supabase Auth. Each approved account controls its own movie choices.
@@ -59,6 +60,8 @@ uv run --env-file .env python -m scripts.refresh_catalogue --missing-only
 uv run --env-file .env python -m scripts.refresh_catalogue --dynamic
 uv run --env-file .env python -m scripts.refresh_catalogue --movie-id 11
 ```
+
+Revision 004 adds the original TMDB language. After upgrading an existing catalogue, run the missing-only command above to populate it for films and series. Unknown languages remain outside specific language filters.
 
 Without flags the command refreshes all extended fields. `--dynamic` updates popularity and Polish availability. `--missing-only` fills unchecked sections. A successful response with no translation or no offers counts as checked. Retry missing translations with a full refresh. Use `--resume` with the same options after interruption or partial failure. Each batch commits up to 20 films. A fresh run replaces the previous refresh checkpoint for that database. Run one catalogue writer at a time.
 
@@ -112,9 +115,12 @@ Use `--sql FILE.sql` to write the current batch before the database transaction.
 | `--exclude-genres` | `"Horror,Documentary"` | Exclude any listed genre |
 | `--min-rating`, `--min-votes` | `6.5`, `500` | Minimum average (0–10) and vote count |
 | `--max-runtime` | `150` | Maximum minutes |
-| `--original-language`, `--country` | `en`, `US` | Original language and country of origin |
+| `--original-language` | `"en\|pl"` | Any listed original language. Use two-letter codes separated by pipes. |
+| `--country` | `US` | Country of origin |
 | `--sort-by` | `vote_average.desc` | Defaults to `popularity.desc`. See `--help` for all choices |
 | `--providers`, `--region` | `Netflix`, `PL` | Provider names or IDs require a market. Region alone sets the release market |
+
+For example, `uv run --env-file .env python -m scripts.import_catalogue --media-type tv --original-language "en|pl" --limit 100` imports up to 100 English or Polish series in total. For multiple languages the importer filters TMDB results locally before fetching details, so rare languages can require more pages. This filter leaves the metadata language unchanged.
 
 For genres and providers, quote lists and use a comma to require all entries or a vertical bar to match any entry. Provider names come from [TMDB's provider list](https://developer.themoviedb.org/reference/watch-providers-movie-list) for the selected market. Availability may include rental and purchase.
 

@@ -93,12 +93,11 @@ function SeriesInfo({ series }: { series: NonNullable<Movie['series']> }) {
 }
 
 function MovieInfo({ movie }: { movie: Movie }) {
-  const { tagline, overview } = movieDescription(movie);
+  const { overview } = movieDescription(movie);
   const origins = movieOrigins(movie);
   const market = movie.vod?.PL;
   return <>
     <View style={s.chips}>{movie.genres.map(g => <Chip key={g} text={g} />)}</View>
-    {!!tagline && <Text style={s.tagline}>{tagline}</Text>}
     {!!overview && <Text style={s.overview}>{overview}</Text>}
     {movie.series && <SeriesInfo key={movie.id} series={movie.series} />}
     {!!movie.director && <><Text style={s.detailLabel}>DIRECTOR</Text><Text style={s.detailValue}>{movie.director}</Text></>}
@@ -245,6 +244,8 @@ function Frame({ userId, email }: { userId: string; email?: string }) {
   const [error, setError] = useState('');
   const [toast, setToast] = useState('');
   const [details, setDetails] = useState<Movie | null>(null);
+  const [override, setOverride] = useState<Preferences>();
+  const activeFilters = override ?? state?.preferences;
   const [filters, setFilters] = useState(false);
   const [accountOpen, setAccountOpen] = useState(false);
   useEffect(() => { if (desktop) setAccountOpen(false); }, [desktop]);
@@ -269,15 +270,16 @@ function Frame({ userId, email }: { userId: string; email?: string }) {
   const savedCount = lists.saved.common.length + lists.saved.mine.length;
   const detailEntry = tab === 'watchlist' && details
     ? lists[listFilter.category].all.find(entry => entry.movie.id === details.id) : undefined;
-  const refresh = useCallback(async (bringBack?: number) => {
-    const [nextState, nextMovies] = await Promise.all([api.state(), api.recommendations(bringBack)]);
+  const loadDeck = useCallback(async (filters?: Preferences, bringBack?: number) => {
+    const [nextState, nextMovies] = await Promise.all([api.state(), api.recommendations(filters, bringBack)]);
     setState(nextState); setRecommendations(nextMovies);
   }, [api]);
+  const refresh = (bringBack?: number) => loadDeck(override, bringBack);
   const boot = useCallback(async () => {
     setLoading(true); setError(''); setAccessStatus(undefined);
-    try { await refresh(); } catch (e) { showError(e); }
+    try { setOverride(undefined); await loadDeck(); } catch (e) { showError(e); }
     finally { setLoading(false); }
-  }, [refresh, showError]);
+  }, [loadDeck, showError]);
   useEffect(() => { void boot(); }, [boot]);
   useEffect(() => { if (toast) { const timer = setTimeout(() => setToast(''), 3300); return () => clearTimeout(timer); } }, [toast]);
 
@@ -321,7 +323,7 @@ function Frame({ userId, email }: { userId: string; email?: string }) {
           votes: [{ movie: target, action }, ...current.votes.filter(v => v.movie.id !== target.id)],
         }));
         setRecommendations(current => current.filter(m => m.id !== target.id));
-        setRecommendations(await api.recommendations());
+        setRecommendations(await api.recommendations(override));
       } else {
         await refresh();
       }
@@ -356,7 +358,19 @@ function Frame({ userId, email }: { userId: string; email?: string }) {
     window.addEventListener('keydown', handler); return () => window.removeEventListener('keydown', handler);
   });
 
-  const savePreferences = (preferences: Preferences) => void perform(async () => { await api.preferences(preferences); await refresh(); setFilters(false); setToast('Your picks, a little more you.'); });
+  const savePreferences = (preferences: Preferences) => void perform(async () => {
+    await api.preferences(preferences);
+    setOverride(undefined);
+    await loadDeck();
+    closeSearch();
+    setToast('Preferences saved.');
+  });
+  const applyFilters = (preferences: Preferences) => void perform(async () => {
+    const picks = await api.recommendations(preferences);
+    setRecommendations(picks);
+    setOverride(preferences);
+    setFilters(false);
+  });
   const nav = (compact = false) => <View style={compact ? s.mobileNav : s.nav}>
     {([{ id: 'discover', label: 'Discover', icon: 'compass' }, { id: 'watchlist', label: 'Watchlist', icon: 'bookmark' }, { id: 'taste', label: 'Taste', icon: 'sliders' }] as const).map(item => <Pressable key={item.id} accessibilityRole="tab" accessibilityState={{ selected: tab === item.id }} onPress={() => {
       if (item.id === 'watchlist' && tab !== 'watchlist' && state) void perform(refresh);
@@ -468,7 +482,7 @@ function Frame({ userId, email }: { userId: string; email?: string }) {
                   </View> : <View style={s.emptyDeck}>
                     <View style={s.emptyIcon}><Icon name="check" size={35} color={C.accent} /></View>
                     <Text style={s.sectionTitle}>That's a wrap.</Text>
-                    <Text style={s.emptySearchText}>{state.preferences.genres.length || state.preferences.min_rating > 0 || state.preferences.max_runtime < 240
+                    <Text style={s.emptySearchText}>{activeFilters && filtersChanged(activeFilters, emptyFilters)
                       ? 'No more titles fit these filters. Try opening up your options.'
                       : 'You’ve explored this collection. Pick something from your watchlist.'}</Text>
                     <Button label="Adjust filters" icon="sliders" style={Platform.OS === 'web' && { alignSelf: 'center' }} onPress={() => setFilters(true)} />
@@ -503,7 +517,20 @@ function Frame({ userId, email }: { userId: string; email?: string }) {
     </View>
   </View>
   {!!toast && <View pointerEvents="none" accessibilityLiveRegion="polite" style={[s.toast, !desktop && { bottom: 85 + insets.bottom }]}><Icon name="check-circle" size={18} color={C.accent} /><Text style={s.toastText}>{toast}</Text></View>}
-  <Modal visible={filters} transparent animationType="fade" onRequestClose={() => setFilters(false)}><View style={s.modalBackdrop}><View style={s.modalPanel}><View style={s.modalHeader}><Text style={s.sectionTitle}>Set the scene</Text><Pressable accessibilityRole="button" accessibilityLabel="Close filters" onPress={() => setFilters(false)} style={s.closeButton}><Icon name="x" color={C.text} /></Pressable></View><ScrollView>{state && <PreferenceForm screen="discover" preferences={state.preferences} genres={state.genres} busy={busy} onSave={savePreferences} />}</ScrollView></View></View></Modal>
+  <Modal visible={filters} transparent animationType="fade" onRequestClose={() => setFilters(false)}>
+    <View style={s.modalBackdrop}>
+      <View style={s.modalPanel}>
+        <View style={s.modalHeader}>
+          <Text style={s.sectionTitle}>Set the scene</Text>
+          <Pressable accessibilityRole="button" accessibilityLabel="Close filters" onPress={() => setFilters(false)} style={s.closeButton}>
+            <Icon name="x" color={C.text} />
+          </Pressable>
+        </View>
+        {filters && state && <PreferenceForm screen="discover" preferences={override ?? state.preferences}
+          genres={state.genres} busy={busy} onSave={applyFilters} error={error} />}
+      </View>
+    </View>
+  </Modal>
   <Modal visible={!!details} transparent animationType="fade" onRequestClose={() => setDetails(null)}><View style={s.modalBackdrop}>{details && <View style={[s.modalPanel, { padding: 0 }]}><ScrollView><View style={s.detailHero}><Artwork backdrop key={details.id} movie={details} style={StyleSheet.absoluteFill} /><LinearGradient colors={['transparent', C.panel]} style={StyleSheet.absoluteFill} /><Pressable accessibilityRole="button" accessibilityLabel="Close movie details" onPress={() => setDetails(null)} style={[s.closeButton, s.detailClose]}><Icon name="x" color={C.text} /></Pressable><View style={s.detailHeroText}>
       <MovieTitles movie={details} variant="detail" />
       <ScrollView horizontal showsHorizontalScrollIndicator={false}>
@@ -665,34 +692,65 @@ function ActionButton({ compact, icon, label, color, fill, large, disabled, onPr
   </View>;
 }
 
+const emptyFilters: Preferences = { genres: [], media_types: [], languages: [], vod: [], min_year: null, min_rating: 0, max_runtime: 240 };
+const filterGroups = [
+  { key: 'media_types', title: 'TYPE', options: ['movie', 'tv'] },
+  { key: 'languages', title: 'ORIGINAL LANGUAGE', options: ['PL', 'EN', 'Others'] },
+  { key: 'vod', title: 'VOD IN PL', options: ['Netflix', 'HBO Max', 'Amazon Video', 'Amazon Prime Video', 'Player', 'CANAL+', 'Premiery Canal+', 'TVP'] },
+] as const;
+
+function filtersChanged(a: Preferences, b: Preferences) {
+  return a.min_year !== b.min_year || a.min_rating !== b.min_rating || a.max_runtime !== b.max_runtime ||
+    (['genres', 'media_types', 'languages', 'vod'] as const).some(key =>
+      a[key].length !== b[key].length || a[key].some(value => !b[key].includes(value)));
+}
+
 type PreferenceFormProps = {
   screen: 'taste' | 'discover'; preferences: Preferences; genres: string[];
-  busy: boolean; onSave: (value: Preferences) => void;
+  busy: boolean; error?: string; onSave: (value: Preferences) => void;
 };
 
 function PreferenceForm(props: PreferenceFormProps) {
   const { preferences, genres } = props;
   const [draft, setDraft] = useState(preferences);
   useEffect(() => setDraft(preferences), [preferences]);
+  const invalidYear = draft.min_year !== null && draft.min_year < 1000;
   const isTaste = props.screen === 'taste';
-  const tasteChanged = draft.min_rating !== preferences.min_rating ||
-    draft.genres.length !== preferences.genres.length || draft.genres.some(genre => !preferences.genres.includes(genre));
+  const groups = [...filterGroups, { key: 'genres' as const, title: 'GENRES', options: genres }];
 
-  return <View>
+  const fields = <View>
     {!isTaste && <Text style={s.formTitle}>What are you in the mood for?</Text>}
-    <Text style={isTaste ? [s.formLabel, { marginTop: 0 }] : s.panelDescription}>Choose a few genres, or leave them all open.</Text>
-    <View style={s.chips}>
-      {genres.map(genre => <Chip key={genre} text={genre} selected={draft.genres.includes(genre)}
-        onPress={() => setDraft({ ...draft, genres: draft.genres.includes(genre) ? draft.genres.filter(g => g !== genre) : [...draft.genres, genre] })} />)}
-    </View>
-    {!isTaste && <>
+    <Text style={s.panelDescription}>{isTaste ? 'Discover starts with these preferences.' : 'Changes apply until you reload the app.'} Leave a group empty to include all options.</Text>
+    {groups.map(({ key, title, options }) => <View key={key}>
+      <Text style={s.formLabel}>{title}</Text>
+      <View style={s.chips}>
+        {options.map(value => {
+          const selected = draft[key].includes(value);
+          const label = key === 'media_types' ? (value === 'movie' ? 'Movie' : 'Series') : value;
+          return <Chip key={value} text={label} selected={selected}
+            onPress={() => setDraft({ ...draft, [key]: selected ? draft[key].filter(v => v !== value) : [...draft[key], value] })} />;
+        })}
+      </View>
+      {key === 'languages' && <>
+        <Text style={s.formLabel}>MINIMUM RELEASE YEAR</Text>
+        <TextInput accessibilityLabel="Minimum release year" style={s.yearInput}
+          keyboardType="number-pad" inputMode="numeric" maxLength={4} selectTextOnFocus
+          placeholder="Any year" placeholderTextColor={C.muted} editable={!props.busy}
+          value={draft.min_year?.toString() ?? ''}
+          onChangeText={text => {
+            if (/^(?:[1-9][0-9]{0,3})?$/.test(text)) setDraft({ ...draft, min_year: text ? Number(text) : null });
+          }} />
+        {invalidYear && <Text style={[s.smallMuted, { color: C.pink }]}>Enter a four-digit year or leave it empty.</Text>}
+      </>}
+    </View>)}
+    <View>
       <Text style={s.formLabel}>HOW MUCH TIME DO YOU HAVE?</Text>
       <View style={s.chips}>
         {[{ text: 'Any length', value: 240 }, { text: 'Under 2 hours', value: 120 }, { text: '90 minutes', value: 90 }].map(option =>
           <Chip key={option.value} text={option.text} selected={draft.max_runtime === option.value}
             onPress={() => setDraft({ ...draft, max_runtime: option.value })} />)}
       </View>
-    </>}
+    </View>
     <Text style={s.formLabel}>MINIMUM RATING</Text>
     <View style={s.ratingOptions}>
       {[[1, 2, 3, 4, 5], [6, 7, 8, 9, 10]].map(group => <View key={group[0]} style={s.ratingGroup}>
@@ -708,16 +766,23 @@ function PreferenceForm(props: PreferenceFormProps) {
         })}
       </View>)}
     </View>
-    {isTaste && tasteChanged && <Button label={props.busy ? 'Saving…' : 'Save preferences'} primary
-      style={{ marginTop: 24 }} disabled={props.busy} onPress={() => props.onSave(draft)} />}
-    {!isTaste && <View style={[s.row, { marginTop: 32, flexWrap: 'wrap' }]}>
-      <Button label={props.busy ? 'Saving…' : 'Find my picks'} primary icon="arrow-right" disabled={props.busy} onPress={() => props.onSave(draft)} />
-      <Button label="Clear filters" disabled={props.busy} onPress={() => setDraft({ genres: [], min_rating: 0, max_runtime: 240 })} />
-    </View>}
+    {isTaste && filtersChanged(draft, preferences) && <Button label={props.busy ? 'Saving…' : 'Save preferences'} primary
+      style={{ marginTop: 24 }} disabled={props.busy || invalidYear} onPress={() => props.onSave(draft)} />}
   </View>;
+  if (isTaste) return fields;
+
+  return <>
+    <ScrollView>{fields}</ScrollView>
+    {!!props.error && <Text accessibilityRole="alert" style={{ color: C.pink }}>{props.error}</Text>}
+    <View style={[s.row, { marginTop: 18, flexWrap: 'wrap' }]}>
+      <Button label={props.busy ? 'Searching…' : 'Search'} primary icon="search" disabled={props.busy || invalidYear} onPress={() => props.onSave(draft)} />
+      <Button label="Clear filters" disabled={props.busy} onPress={() => setDraft(emptyFilters)} />
+    </View>
+  </>;
 }
 
 const s = StyleSheet.create({
+  yearInput: { width: 120, paddingHorizontal: 14, paddingVertical: 11, backgroundColor: C.bg, color: C.text, fontSize: 15, borderRadius: 10, borderWidth: 1, borderColor: C.line },
   footer: { marginTop: 'auto', paddingTop: 32, flexDirection: 'row', justifyContent: 'center', alignItems: 'center', gap: 4 },
   seriesSummary: { color: C.accent, fontSize: 12, marginTop: 4, fontWeight: '600' },
   seasonsToggle: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', minHeight: 46 },
@@ -758,7 +823,7 @@ const s = StyleSheet.create({
   mobileNav: { flexDirection: 'row', borderTopWidth: 1, borderColor: C.line, backgroundColor: '#17181b', paddingTop: 11, paddingBottom: 12 }, mobileNavItem: { flex: 1, alignItems: 'center', gap: 5 }, mobileNavLabel: { color: C.muted, fontSize: 10 },
   toast: { position: 'absolute', bottom: 25, alignSelf: 'center', maxWidth: '90%', backgroundColor: '#292d23', borderWidth: 1, borderColor: '#4b5838', borderRadius: 12, paddingHorizontal: 20, paddingVertical: 15, flexDirection: 'row', gap: 10, alignItems: 'center', shadowColor: '#000', shadowRadius: 10, shadowOpacity: .25 }, toastText: { color: C.text, fontSize: 12, flexShrink: 1 }, errorBanner: { margin: 15, padding: 15, backgroundColor: '#3a2329', borderRadius: 8, flexDirection: 'row', alignItems: 'center', gap: 10 },
   modalBackdrop: { flex: 1, backgroundColor: '#000000b8', alignItems: 'center', justifyContent: 'center', padding: 20 }, modalPanel: { width: '100%', maxWidth: 540, maxHeight: '90%', backgroundColor: C.panel, borderRadius: 18, padding: 28, borderWidth: 1, borderColor: '#3a3b3f', overflow: 'hidden' }, modalHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 24 }, closeButton: { width: 35, height: 35, alignItems: 'center', justifyContent: 'center', borderRadius: 20, backgroundColor: '#292a2e' }, formTitle: { fontSize: 16, color: C.text, fontWeight: '500' }, formLabel: { textTransform: 'uppercase', fontSize: 9, letterSpacing: 1.5, fontWeight: '600', color: '#aaaaad', marginTop: 30, marginBottom: 13 },
-  detailHero: { minHeight: 285, justifyContent: 'flex-end', paddingTop: 60, overflow: 'hidden' }, detailClose: { position: 'absolute', top: 15, right: 15 }, detailHeroText: { marginBottom: 14, marginHorizontal: 20 }, detailTitle: { color: C.text, fontSize: 32, letterSpacing: -1, fontWeight: '700' }, detailBody: { padding: 28, paddingTop: 5 }, tagline: { color: '#c2cba9', fontStyle: 'italic', fontSize: 13, marginTop: 23, lineHeight: 21 }, overview: { color: '#b9b9bd', fontSize: 14, lineHeight: 24, marginTop: 15, marginBottom: 10 }, detailLabel: { color: '#73767a', letterSpacing: 1.5, fontSize: 9, marginTop: 20 }, detailValue: { color: '#dddcd7', marginTop: 6, fontSize: 12, lineHeight: 20 },
+  detailHero: { minHeight: 285, justifyContent: 'flex-end', paddingTop: 60, overflow: 'hidden' }, detailClose: { position: 'absolute', top: 15, right: 15 }, detailHeroText: { marginBottom: 14, marginHorizontal: 20 }, detailTitle: { color: C.text, fontSize: 32, letterSpacing: -1, fontWeight: '700' }, detailBody: { padding: 28, paddingTop: 5 }, overview: { color: '#b9b9bd', fontSize: 14, lineHeight: 24, marginTop: 15, marginBottom: 10 }, detailLabel: { color: '#73767a', letterSpacing: 1.5, fontSize: 9, marginTop: 20 }, detailValue: { color: '#dddcd7', marginTop: 6, fontSize: 12, lineHeight: 20 },
   listTools: { gap: 14, marginBottom: 16 },
   categories: { flexDirection: 'row', borderBottomWidth: 1, borderBottomColor: C.line, marginBottom: 16 },
   category: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 4, paddingVertical: 10, paddingHorizontal: 12, borderBottomWidth: 2, borderBottomColor: 'transparent' },

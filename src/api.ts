@@ -32,7 +32,7 @@ export type Movie = {
 export type MovieSearch = { filters: string[]; movies: Movie[] };
 export type Action = 'like' | 'pass' | 'watched';
 export type WatchlistActivity = Record<Action, Movie[]>;
-export type Preferences = { genres: string[]; min_rating: number; max_runtime: number };
+export type Preferences = { media_types: string[]; languages: string[]; vod: string[]; genres: string[]; min_year: number | null; min_rating: number; max_runtime: number };
 export type State = {
   preferences: Preferences; genres: string[]; catalogue_size: number;
   votes: { movie: Movie; action: Action }[]; can_undo: boolean;
@@ -79,8 +79,8 @@ async function request<T>(userId: string, path: string, method = 'GET', body?: u
 export const apiForUser = (userId: string) => ({
   state: () => request<State>(userId, '/api/state'),
   otherWatchlists: () => request<WatchlistActivity>(userId, '/api/watchlist/activity'),
-  recommendations: (preferId?: number) => request<Movie[]>(userId,
-    `/api/recommendations?limit=20${preferId === undefined ? '' : `&prefer_id=${preferId}`}`),
+  recommendations: (filters?: Preferences, preferId?: number) => request<Movie[]>(userId,
+    `/api/recommendations?limit=20${preferId === undefined ? '' : `&prefer_id=${preferId}`}`, filters ? 'POST' : 'GET', filters),
   searchMovies: (query: string) => request<MovieSearch>(userId, '/api/movies/search', 'POST', { query }, 60000),
   vote: (movie: Movie, action: Action) => request(userId, '/api/votes', 'POST', { movie_id: movie.id, action }),
   removeFromWatchlist: (movieId: number) => request(userId, `/api/watchlist/${movieId}`, 'DELETE'),

@@ -20,7 +20,7 @@ class Relationships:
     offers: list[dict] = field(default_factory=list)
 
     def collect(self, movie_id: int, data: Metadata, *, include_market=True) -> dict:
-        fields = dict(popularity=data.popularity, popularity_checked_at=data.checked_at)
+        fields = dict(original_language=data.original_language, popularity=data.popularity, popularity_checked_at=data.checked_at)
         if data.series is not None:
             show = data.series
             self.series.append(dict(movie_id=movie_id, **show.model_dump(exclude={"seasons", "creators"})))
@@ -99,6 +99,8 @@ def refresh_rows(db: Session, results: dict[int, Metadata], missing_only=False) 
         fields = relations.collect(movie.id, data, include_market=movie.id not in checked_markets)
         if missing_only and movie.popularity_checked_at is not None:
             del fields["popularity"], fields["popularity_checked_at"]
+        if missing_only and movie.original_language:
+            del fields["original_language"]
         if data.polish is not None:
             origin_ids.append(movie.id)
         for key, value in fields.items():

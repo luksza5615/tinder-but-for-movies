@@ -64,6 +64,7 @@ class CatalogueMovie(Base):
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
     # Positive TMDB movie IDs and negated TMDB TV IDs share the voting namespace.
     title: Mapped[str]
+    original_language: Mapped[str | None] = mapped_column(String(2))
     release_date: Mapped[date | None]
     rating: Mapped[float]
     vote_count: Mapped[int]

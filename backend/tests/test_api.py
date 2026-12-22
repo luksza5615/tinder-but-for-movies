@@ -1,7 +1,7 @@
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -334,13 +334,80 @@ def test_filters_and_empty_results(client):
     assert client.put("/api/preferences", headers=headers, json={**prefs, "genres": ["invalid"]}).status_code == 422
 
 
-def test_personalized_ranking(client):
+def test_discover_overrides_do_not_change_taste(client, db_sessions):
+    from backend.db import MovieVodMarket, MovieVodOffer
+
+    data = snapshot()
+    for key, language, provider_id, provider in [
+        (1, "pl", 8, "Netflix"), (2, "en", 10, "Amazon Video"),
+        (3, "fr", 8, "Netflix"), (4, "en", 119, "Amazon Prime Video"),
+    ]:
+        metadata = data.films[key].metadata
+        metadata.original_language = language
+        metadata.market = Market(rent=[dict(provider_id=provider_id, provider_name=provider)])
+    with db_sessions.begin() as db:
+        publish(db, data)
+        db.add(MovieVodMarket(movie_id=4, market="US", checked_at=CHECKED))
+        db.flush()
+        db.add(MovieVodOffer(movie_id=4, market="US", provider_id=8, access_type="rent"))
+
     headers = member_headers()
-    # A liked romance should boost other romance films, rather than watched status doing so.
+    path = "/api/recommendations"
+    taste = dict(media_types=["movie"], languages=["PL"], vod=["Netflix"])
+    client.put("/api/preferences", headers=headers, json=taste).raise_for_status()
+    initial = client.get(path, headers=headers).json()
+    assert [card["id"] for card in initial] == [1]
+
+    def search(**filters):
+        response = client.post(path, headers=headers, json=filters)
+        response.raise_for_status()
+        return [card["id"] for card in response.json()]
+
+    assert search(languages=["Others"]) == [3]
+    assert search(languages=["EN", "Others"], vod=["Netflix", "Amazon Video"]) == [2, 3]
+    assert search(languages=["PL", "EN"], vod=["Netflix"]) == [1]
+    assert search(vod=["Amazon Prime Video"]) == [4]
+    assert client.post(path, headers=headers, json={"languages": ["FR"]}).status_code == 422
+    assert client.get(path, headers=headers).json() == initial
+    saved = client.get("/api/state", headers=headers).json()["preferences"]
+    assert all(saved[key] == value for key, value in taste.items())
+
+
+def test_minimum_year_defaults_and_discover_override(client, db_sessions):
+    with db_sessions.begin() as db:
+        db.get(CatalogueMovie, 1).release_date = date(1989, 12, 31)
+        db.get(CatalogueMovie, 2).release_date = date(1990, 1, 1)
+        db.get(CatalogueMovie, 3).release_date = None
+
+    headers = member_headers()
+    path = "/api/recommendations"
+    assert client.get("/api/state", headers=headers).json()["preferences"]["min_year"] == 1990
+    assert [m["id"] for m in client.get(path, headers=headers).json()] == [2, 4, 5, 194]
+    client.put("/api/preferences", headers=headers, json={"min_year": 2020}).raise_for_status()
+    temporary = client.post(path, headers=headers, json={"min_year": 1989}).json()
+    assert [m["id"] for m in temporary] == [1, 2, 4, 5, 194]
+    assert [m["id"] for m in client.get(path, headers=headers).json()] == [4, 5, 194]
+    assert client.put("/api/preferences", headers=headers, json={"min_year": 199}).status_code == 422
+    client.put("/api/preferences", headers=headers, json={"min_year": None}).raise_for_status()
+    assert len(client.get(path, headers=headers).json()) == len(MOVIES)
+
+
+def test_year_then_rating_break_popularity_ties_before_limit(client, db_sessions):
+    with db_sessions.begin() as db:
+        for key, released, rating in [(1, date(2024, 1, 1), 10), (2, date(2025, 12, 1), 7),
+                                      (3, date(2025, 1, 1), 8), (4, None, 10)]:
+            movie = db.get(CatalogueMovie, key)
+            movie.popularity, movie.release_date, movie.rating = 100, released, rating
+    deck = client.get("/api/recommendations?limit=3", headers=member_headers()).json()
+    assert [card["id"] for card in deck] == [3, 2, 1]
+
+
+def test_personalized_reasons_preserve_popularity_order(client):
+    headers = member_headers()
     client.post("/api/votes", headers=headers, json={"movie_id": 194, "action": "like"})
-    top = client.get("/api/recommendations", headers=headers).json()[0]
-    assert set(top["genres"]) & {"Romance", "Comedy"}
-    assert top["reason"].startswith("More")
+    deck = client.get("/api/recommendations", headers=headers).json()
+    assert [card["id"] for card in deck] == [1, 2, 3, 4, 5]
+    assert deck[-1]["reason"].startswith("More")
 
 
 def test_invalid_votes(client):
@@ -456,6 +523,9 @@ def test_tv_and_movie_share_tmdb_id_but_have_independent_votes(client, db_sessio
     headers = member_headers()
     path = "/api/recommendations"
     cards = {c["id"]: c for c in client.get(path, headers=headers).json()}
+    for types, expected in [(["tv"], {-1}), (["movie"], set(cards) - {-1}), (["tv", "movie"], set(cards))]:
+        filtered = client.post(path, headers=headers, json={"media_types": types}).json()
+        assert {card["id"] for card in filtered} == expected
     assert cards[1]["title"] == "Movie 1"
     assert cards[-1]["tmdb_id"] == 1 and cards[-1]["media_type"] == "tv"
     assert cards[-1]["series"] == series.model_dump(mode="json")
@@ -478,7 +548,7 @@ def test_rank_then_limit_and_undo_respects_filters(client, db_sessions):
         assert client.get(path, headers=headers, params={"limit": limit}).status_code == 422
     client.post("/api/votes", headers=headers, json={"movie_id": 194, "action": "like"}).raise_for_status()
     first = client.get(path, headers=headers, params={"limit": 1, "prefer_id": 194}).json()
-    assert first[0]["id"] == 65
+    assert first[0]["id"] == 1
     undone = client.post("/api/undo", headers=headers).json()["movie_id"]
     params = {"limit": 1, "prefer_id": undone}
     assert client.get(path, headers=headers, params=params).json()[0]["id"] == 194

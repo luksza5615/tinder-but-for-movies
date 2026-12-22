@@ -91,6 +91,9 @@ def merge_movies():
         name = sql.Identifier(column.name).as_string()
         clock = "imported_at"
         value = f"EXCLUDED.{name}"
+        if column.name == "original_language":
+            updates.append(f"{name} = COALESCE({value}, m.{name})")
+            continue
         if column.name in ("popularity", "popularity_checked_at"):
             clock = "popularity_checked_at"
         elif column.name.endswith("_pl") or column.name == "metadata_checked_at":

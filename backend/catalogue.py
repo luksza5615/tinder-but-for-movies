@@ -1,12 +1,25 @@
 """Database reads shared by recommendations, watchlists and voting."""
 from collections.abc import Collection
-from datetime import timezone
+from datetime import date, timezone
+from typing import Literal
 
-from sqlalchemy import case, func, select
+from pydantic import BaseModel, Field
+from sqlalchemy import case, extract, func, select
 from sqlalchemy.orm import Session
 
 from backend.db import (CatalogueMovie, DiscoveredMovie, Genre, MovieGenre, MovieOrigin,
                         MovieVodMarket, MovieVodOffer, Profile, Season, Series, SeriesCreator, VodProvider, Vote)
+
+
+class Preferences(BaseModel):
+    media_types: list[Literal["movie", "tv"]] = Field(default_factory=list, max_length=2)
+    languages: list[Literal["PL", "EN", "Others"]] = Field(default_factory=list, max_length=3)
+    vod: list[Literal["Netflix", "HBO Max", "Amazon Video", "Amazon Prime Video", "Player",
+                      "CANAL+", "Premiery Canal+", "TVP"]] = Field(default_factory=list, max_length=8)
+    genres: list[str] = Field(default_factory=list, max_length=50)
+    min_year: int | None = Field(default=1990, ge=1000, le=9999)
+    min_rating: float = Field(default=0, ge=0, le=10)
+    max_runtime: int = Field(default=240, ge=60, le=240)
 
 
 def catalogue_size(db: Session) -> int:
@@ -106,36 +119,50 @@ def genre_affinity(db: Session, profile_id: int) -> dict[str, float]:
     return affinity
 
 
-def recommend(db: Session, profile: Profile, limit: int, prefer_id: int | None) -> list[dict]:
-    prefs = profile.preferences
+def recommend(db: Session, profile: Profile, limit: int, prefer_id: int | None, prefs: Preferences) -> list[dict]:
     affinity = genre_affinity(db, profile.id)
     seen = select(Vote.id).where(Vote.profile_id == profile.id, Vote.movie_id == CatalogueMovie.id)
     query = select(CatalogueMovie.id).where(
         CatalogueMovie.active, ~seen.exists(),
-        CatalogueMovie.rating >= prefs["min_rating"],
-        (CatalogueMovie.runtime <= prefs["max_runtime"]) |
-        ((CatalogueMovie.id < 0) & CatalogueMovie.runtime.is_(None) & (prefs["max_runtime"] == 240)),
+        CatalogueMovie.rating >= prefs.min_rating,
+        (CatalogueMovie.runtime <= prefs.max_runtime) |
+        ((CatalogueMovie.id < 0) & CatalogueMovie.runtime.is_(None) & (prefs.max_runtime == 240)),
     )
-    if prefs["genres"]:
+    if prefs.min_year is not None:
+        query = query.where(CatalogueMovie.release_date >= date(prefs.min_year, 1, 1))
+    types = set(prefs.media_types)
+    if len(types) == 1:
+        query = query.where(CatalogueMovie.id < 0 if "tv" in types else CatalogueMovie.id > 0)
+    languages = set(prefs.languages)
+    if languages and len(languages) < 3:
+        language = CatalogueMovie.original_language
+        if "Others" in languages:
+            excluded = {"PL", "EN"} - languages
+            query = query.where(language.not_in([code.lower() for code in excluded]))
+        else:
+            query = query.where(language.in_([code.lower() for code in languages]))
+    if prefs.vod:
+        offers = (select(MovieVodOffer.movie_id).join(VodProvider)
+                  .where(MovieVodOffer.movie_id == CatalogueMovie.id, MovieVodOffer.market == "PL",
+                         VodProvider.name.in_(prefs.vod)))
+        query = query.where(offers.exists())
+    if prefs.genres:
         matches = (select(MovieGenre.movie_id).join(Genre)
-                   .where(MovieGenre.movie_id == CatalogueMovie.id, Genre.name.in_(prefs["genres"])))
+                   .where(MovieGenre.movie_id == CatalogueMovie.id, Genre.name.in_(prefs.genres)))
         query = query.where(matches.exists())
     if prefer_id is not None:
         # Undo may bring back a film that would otherwise fall outside the limited deck.
         query = query.order_by((CatalogueMovie.id == prefer_id).desc())
-    if affinity:
-        points = case(affinity, value=Genre.name, else_=0.0)
-        scores = (select(MovieGenre.movie_id, func.sum(points).label("score")).join(Genre)
-                  .group_by(MovieGenre.movie_id).subquery())
-        query = query.outerjoin(scores, scores.c.movie_id == CatalogueMovie.id)
-        query = query.order_by((func.coalesce(scores.c.score, 0) * 0.8 + CatalogueMovie.rating * 0.05).desc())
-    ids = db.scalars(query.order_by(CatalogueMovie.popularity.desc(), CatalogueMovie.id).limit(limit)).all()
+    query = query.order_by(CatalogueMovie.popularity.desc(),
+                           extract("year", CatalogueMovie.release_date).desc().nulls_last(),
+                           CatalogueMovie.rating.desc(), CatalogueMovie.id)
+    ids = db.scalars(query.limit(limit)).all()
     cards = movie_cards(db, ids)
     result = []
     for movie_id in ids:
         movie = cards[movie_id]
         favourite = next((g for g in movie["genres"] if affinity.get(g, 0) > 0), None)
-        selected = next((g for g in movie["genres"] if g in prefs["genres"]), None)
+        selected = next((g for g in movie["genres"] if g in prefs.genres), None)
         reason = (f"More {favourite.lower()} to fall for" if favourite else
                   f"For your love of {selected.lower()}" if selected else
                   "A series picked for you" if movie_id < 0 else "A little movie magic, picked for you")

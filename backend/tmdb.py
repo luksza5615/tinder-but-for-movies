@@ -16,6 +16,7 @@ class Summary(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, allow_inf_nan=False)
     id: int = Field(gt=0)
     title: str = Field(min_length=1)
+    original_language: str | None = Field(default=None, pattern=r"^[a-z]{2}$")
     release_date: date | None = None
     vote_average: float = Field(ge=0, le=10)
     vote_count: int = Field(ge=0)
@@ -120,6 +121,7 @@ class WatchResults(BaseModel):
 
 
 class DynamicDetails(BaseModel):
+    original_language: str | None = Field(default=None, pattern=r"^[a-z]{2}$")
     id: int
     popularity: float = Field(ge=0, allow_inf_nan=False)
     watch: WatchResults = Field(alias="watch/providers")
@@ -156,6 +158,7 @@ class TVDetails(Details, Series):
 
 
 class Metadata(BaseModel):
+    original_language: str | None = Field(default=None, pattern=r"^[a-z]{2}$")
     series: Series | None = None
     checked_at: datetime
     popularity: float
@@ -170,7 +173,8 @@ class Metadata(BaseModel):
         except ValidationError as error:
             fields = ", ".join(str(e["loc"][0]) for e in error.errors() if e["loc"])
             raise ImportFailure(f"Invalid PL availability for {data.id}: {fields}") from None
-        result = cls(checked_at=datetime.now(timezone.utc), popularity=data.popularity, market=market)
+        result = cls(checked_at=datetime.now(timezone.utc), popularity=data.popularity, market=market,
+                     original_language=data.original_language)
         if isinstance(data, TVDetails):
             result.series = data.series_data()
         if isinstance(data, FullDetails):
@@ -325,10 +329,12 @@ class TMDB:
             runtime = next((n for n in details.episode_run_time if n > 0),
                            (details.last_episode_to_air or {}).get("runtime"))
         actors = sorted(details.credits.cast, key=lambda p: p.order)[:3]
+        metadata = Metadata.from_details(details)
+        metadata.original_language = metadata.original_language or movie.original_language
         return Film(
             id=movie.id, title=movie.title, release_date=movie.release_date,
             rating=movie.vote_average, vote_count=movie.vote_count, popularity=details.popularity,
-            metadata=Metadata.from_details(details),
+            metadata=metadata,
             genre_ids=list(dict.fromkeys(movie.genre_ids)), poster_path=movie.poster_path or "",
             backdrop_path=movie.backdrop_path or "", overview=movie.overview or "",
             runtime=runtime or None, tagline=details.tagline or "",

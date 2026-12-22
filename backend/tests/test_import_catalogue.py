@@ -18,7 +18,7 @@ def summary(key):
 
 
 def details(key):
-    return {"id": key, "popularity": 14, "origin_country": ["PL", "DE"],
+    return {"id": key, "popularity": 14, "original_language": "en", "origin_country": ["PL", "DE"],
             "translations": {"translations": [{"iso_639_1": "pl", "iso_3166_1": "PL",
                                                "data": {"title": "Polski", "overview": "Opis"}}]},
             "watch/providers": {"results": {"PL": {"rent": [{"provider_id": 8, "provider_name": "Example"}]}}},
@@ -33,15 +33,46 @@ async def fetch(handler, snapshot, checkpoint=None):
         await download(TMDB(client, "private-key", snapshot.language), snapshot, checkpoint)
 
 
-def test_tv_import_and_refresh(tmp_path):
+def test_multiple_original_languages_share_limit_and_resume(tmp_path):
+    checkpoint = tmp_path / "languages.json"
+    data = Snapshot(limit=2, language="en-US", genres={878: "Sci-Fi"},
+                    filters=Filters(original_language="en|pl"))
+    calls = []
+
+    def respond(request):
+        path, params = request.url.path, request.url.params
+        if path == "/3/discover/movie":
+            assert "with_original_language" not in params
+            page = int(params["page"])
+            calls.append(page)
+            if calls == [1, 2]:
+                return httpx.Response(401)
+            rows = {1: [(1, "fr")], 2: [(2, "pl"), (3, "de"), (4, "en"), (5, "pl")]}
+            return httpx.Response(200, json={"page": page, "total_pages": 2, "results": [
+                dict(summary(i), original_language=lang) for i, lang in rows[page]]})
+        assert path in ("/3/movie/2", "/3/movie/4")
+        return httpx.Response(200, json=details(int(path.rsplit("/", 1)[1])))
+
+    with pytest.raises(ImportFailure, match="401"):
+        asyncio.run(fetch(respond, data, checkpoint))
+    resumed = Snapshot.model_validate_json(checkpoint.read_bytes())
+    asyncio.run(fetch(respond, resumed, checkpoint))
+    assert calls == [1, 2, 2]
+    assert list(resumed.films) == [2, 4]
+
+
+def test_tv_import_and_refresh(tmp_path, caplog):
     def respond(request):
         path = request.url.path
         if path == "/3/genre/tv/list":
             return httpx.Response(200, json={"genres": [{"id": 18, "name": "Drama"}]})
         if path == "/3/discover/tv":
             assert "first_air_date.lte" in request.url.params
+            assert "with_original_language" not in request.url.params
             return httpx.Response(200, json={"page": 1, "total_pages": 1, "results": [
-                dict(id=1, genre_ids=[18], name="Show", first_air_date="2021-12-01",
+                dict(summary(2), name="Excluded", original_language="de", genre_ids=[18]),
+                dict(summary(2942), name="Unknown genre", original_language="en", genre_ids=[18, 999]),
+                dict(id=1, original_language="pl", genre_ids=[18], name="Show", first_air_date="2021-12-01",
                      vote_average=8, vote_count=10, popularity=10)]})
         assert path == "/3/tv/1"
         record = dict(details(1), created_by=[{"name": "Writer"}], episode_run_time=[],
@@ -52,12 +83,16 @@ def test_tv_import_and_refresh(tmp_path):
         return httpx.Response(200, json=record)
 
     async def run():
-        snapshot = Snapshot(media_type="tv", language="en-US", limit=1)
+        snapshot = Snapshot(media_type="tv", language="en-US", limit=1,
+                            filters=Filters(original_language="en|pl"))
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
             api = TMDB(client, "key", "en-US", "tv")
             checkpoint = tmp_path / "tv.json"
             await download(api, snapshot, checkpoint)
-            movie = Snapshot.model_validate_json(checkpoint.read_bytes()).films[1]
+            saved = Snapshot.model_validate_json(checkpoint.read_bytes())
+            assert saved.rejected == 1 and set(saved.films) == {1}
+            assert "Skipping TMDB tv 2942: unknown genre IDs [999]" in caplog.text
+            movie = saved.films[1]
             assert movie.title == "Show" and movie.release_date.year == 2021
             assert movie.runtime == 44 and movie.director == "D"
             assert movie.metadata.series.creators == ["Writer"]
@@ -128,6 +163,21 @@ def test_resume_failed_page_without_downloading_successful_details_twice(tmp_pat
     asyncio.run(fetch(respond, resumed, checkpoint))
     assert set(resumed.films) == {1, 2}
     assert calls.count("/3/movie/1") == 1 and calls.count("/3/movie/2") == 2
+
+
+def test_unknown_genres_skip_to_next_page():
+    data = Snapshot(limit=1, language="en-US", genres={878: "Science Fiction"})
+
+    def respond(request):
+        if request.url.path.endswith("/discover/movie"):
+            page = int(request.url.params["page"])
+            record = dict(summary(1), genre_ids=[999]) if page == 1 else summary(2)
+            return httpx.Response(200, json={"results": [record], "page": page, "total_pages": 2})
+        assert request.url.path == "/3/movie/2"
+        return httpx.Response(200, json=details(2))
+
+    asyncio.run(fetch(respond, data))
+    assert set(data.films) == {2} and data.rejected == 1
 
 
 def test_missing_details_use_next_film_on_same_page():
@@ -273,6 +323,7 @@ def test_year_range_and_resume_filters(monkeypatch, tmp_path):
     "--year 2022 --year-to 2024", "--year-from 2020 --year-to 2019", "--providers 8",
     "--min-votes -1", "--min-rating 11", "--max-runtime 0", "--country USA", "--region 12",
     "--original-language en-US", "--sort-by invalid", "--sql-only", "--sql x.sql --dry-run", "--sql x.db",
+    "--original-language en,pl", "--original-language en||pl", "--original-language en|",
 ])
 def test_invalid_cli_options_fail_before_download(monkeypatch, args):
     monkeypatch.setattr("sys.argv", ["import_catalogue", *args.split()])

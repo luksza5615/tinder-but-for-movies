@@ -11,7 +11,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from backend.auth import allowed_user_ids, require_member
-from backend.catalogue import catalogue_size, genre_names, movie_cards, recommend
+from backend.catalogue import Preferences, catalogue_size, genre_names, movie_cards, recommend
 from backend.db import (ROOT, CatalogueMovie, DiscoveredMovie, Event, Profile,
                         SessionLocal, Vote, engine, insert_for)
 from backend.movie_search import SearchError, search_movies, verify_screenward
@@ -71,12 +71,6 @@ def lock_profile(key: str = Depends(profile_key), db: Session = Depends(get_db))
     return db.scalars(statement.returning(Profile)).one()
 
 
-class Preferences(BaseModel):
-    genres: list[str] = Field(default_factory=list, max_length=20)
-    min_rating: float = Field(default=0, ge=0, le=10)
-    max_runtime: int = Field(default=240, ge=60, le=240)
-
-
 class VoteInput(BaseModel):
     movie_id: int
     action: Literal["like", "pass", "watched"]
@@ -104,7 +98,7 @@ def latest_event(profile_id: int):
 def state(profile: Profile = Depends(get_profile), db: Session = Depends(get_db)):
     votes = db.scalars(select(Vote).where(Vote.profile_id == profile.id).order_by(Vote.id.desc())).all()
     cards = movie_cards(db, {v.movie_id for v in votes})
-    return {"preferences": profile.preferences, "genres": genre_names(db), "catalogue_size": catalogue_size(db),
+    return {"preferences": Preferences.model_validate(profile.preferences), "genres": genre_names(db), "catalogue_size": catalogue_size(db),
             "votes": [{"movie": cards[v.movie_id], "action": v.action} for v in votes if v.movie_id in cards],
             "can_undo": db.scalar(latest_event(profile.id)) is not None}
 
@@ -149,7 +143,16 @@ def preferences(value: Preferences, profile: Profile = Depends(lock_profile), db
 @app.get("/api/recommendations")
 def recommendations(limit: int = Query(20, ge=1, le=50), prefer_id: int | None = Query(None, ge=-2147483647, le=2147483647),
                     profile: Profile = Depends(get_profile), db: Session = Depends(get_db)):
-    return recommend(db, profile, limit, prefer_id)
+    return recommend(db, profile, limit, prefer_id, Preferences.model_validate(profile.preferences))
+
+
+@app.post("/api/recommendations")
+def filtered_recommendations(value: Preferences, limit: int = Query(20, ge=1, le=50),
+                             prefer_id: int | None = Query(None, ge=-2147483647, le=2147483647),
+                             profile: Profile = Depends(get_profile), db: Session = Depends(get_db)):
+    if set(value.genres).difference(genre_names(db)):
+        raise HTTPException(422, "Unknown genre.")
+    return recommend(db, profile, limit, prefer_id, value)
 
 
 @app.post("/api/movies/search")

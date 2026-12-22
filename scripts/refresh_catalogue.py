@@ -24,7 +24,7 @@ def selection(args):
     if args.missing_only:
         checked = select(MovieVodMarket.movie_id).where(MovieVodMarket.market == "PL")
         query = query.where(Movie.metadata_checked_at.is_(None) | Movie.popularity_checked_at.is_(None)
-                            | Movie.id.not_in(checked))
+                            | Movie.original_language.is_(None) | Movie.id.not_in(checked))
     with SessionLocal() as db:
         return list(db.scalars(query.limit(args.limit)))
 

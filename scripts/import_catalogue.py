@@ -51,7 +51,7 @@ class Filters(BaseModel):
     min_rating: float | None = Field(default=None, ge=0, le=10)
     min_votes: int | None = Field(default=None, ge=0)
     max_runtime: int | None = Field(default=None, gt=0)
-    original_language: str | None = Field(default=None, pattern="^[a-z]{2}$")
+    original_language: str | None = Field(default=None, pattern=r"^[a-z]{2}(\|[a-z]{2})*$")
     country: str | None = Field(default=None, pattern="^[A-Z]{2}$")
     sort_by: str = "popularity.desc"
     providers: str | None = None
@@ -64,13 +64,20 @@ class Filters(BaseModel):
             raise ValueError("The release range is reversed or entirely in the future.")
         return start, end
 
+    @property
+    def original_languages(self) -> set[str]:
+        return set(self.original_language.split("|")) if self.original_language else set()
+
     async def query(self, api: TMDB, genres: dict[int, str]):
         params = {
             "sort_by": self.sort_by, "vote_average.gte": self.min_rating,
             "vote_count.gte": self.min_votes, "with_runtime.lte": self.max_runtime,
-            "with_original_language": self.original_language, "with_origin_country": self.country,
+            "with_origin_country": self.country,
             "region": self.region,
         }
+        languages = self.original_languages
+        if len(languages) == 1:
+            params["with_original_language"] = next(iter(languages))
         if self.genres is not None:
             params["with_genres"] = resolve_ids(self.genres, genres, "genres")
         if self.exclude_genres is not None:
@@ -139,12 +146,17 @@ async def download(api: TMDB, snapshot: Snapshot, checkpoint: Path | None):
         snapshot.genres = await api.genres()
     films = snapshot.films
     query = await snapshot.filters.query(api, snapshot.genres)
+    # Discover documents only a single original language. Filter OR lists
+    # before enrichment to keep one sorted result stream and one checkpoint.
+    languages = snapshot.filters.original_languages
     if checkpoint:
         snapshot.save(checkpoint)
     while len(films) < snapshot.limit and snapshot.periods:
         page = await api.discover(snapshot.next_page, *snapshot.periods[-1], **query)
         pending = {}
         for record in page.results:
+            if len(languages) > 1 and record.get("original_language") not in languages:
+                continue
             try:
                 movie = schema.model_validate(record)
             except ValidationError:
@@ -156,8 +168,12 @@ async def download(api: TMDB, snapshot: Snapshot, checkpoint: Path | None):
             if movie.id in films or movie.id in pending:
                 snapshot.duplicates += 1
                 continue
-            if set(movie.genre_ids).difference(snapshot.genres):
-                raise ImportFailure(f"Unknown genre on movie {movie.id}. Refresh the genre list.")
+            unknown = set(movie.genre_ids).difference(snapshot.genres)
+            if unknown:
+                snapshot.rejected += 1
+                logging.warning("Skipping TMDB %s %s: unknown genre IDs %s",
+                                snapshot.media_type, movie.id, sorted(unknown))
+                continue
             pending[movie.id] = movie
 
         # A 404 may leave space for another film on this same page.
@@ -192,7 +208,7 @@ def upsert(db: Session, model, rows: list[dict]):
     statement = insert_for(db, model).values(rows)
     fields = {key: statement.excluded[key] for key in rows[0] if key != "id"}
     if model is CatalogueMovie:
-        for name in ("title_pl", "overview_pl", "tagline_pl"):
+        for name in ("original_language", "title_pl", "overview_pl", "tagline_pl"):
             fields[name] = func.coalesce(fields[name], getattr(model, name))
     db.execute(statement.on_conflict_do_update(index_elements=["id"], set_=fields))
 
@@ -302,7 +318,8 @@ def main():
     group.add_argument("--min-rating", type=float, help="Minimum TMDB rating (0-10)")
     group.add_argument("--min-votes", type=int, help="Minimum number of votes")
     group.add_argument("--max-runtime", type=int, help="Maximum runtime in minutes")
-    group.add_argument("--original-language", type=str.lower, help="Original language code, e.g. en")
+    group.add_argument("--original-language", type=str.lower,
+                       help='Original language code or quoted OR list, e.g. en or "en|pl"')
     group.add_argument("--country", type=str.upper, help="Production country code, e.g. US")
     group.add_argument("--sort-by", choices=SORTS, default="popularity.desc", help="Default: popularity.desc")
     group.add_argument("--providers", help="Provider names or TMDB IDs, requires --region")
