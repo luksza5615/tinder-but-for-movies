@@ -181,7 +181,7 @@ function AuthGate() {
   return <SafeAreaView style={s.root}><View style={[s.center, { padding: 24 }]}>
     <View style={s.row}>
       <View style={s.brandMark}><Icon name="aperture" color={C.bg} size={25} /></View>
-      <Text style={s.brandText}>frame<Text style={{ color: C.accent }}>.</Text></Text>
+      <Text style={s.brandText}>MoWe<Text style={{ color: C.accent }}>.</Text></Text>
     </View>
     {loading ? <ActivityIndicator accessibilityLabel="Checking sign-in" color={C.accent} /> : <>
       {!!error && <Text accessibilityRole="alert" style={[s.smallMuted, { color: C.pink, textAlign: 'center' }]}>{error}</Text>}
@@ -388,7 +388,7 @@ function Frame({ userId, email }: { userId: string; email?: string }) {
   return <SafeAreaView style={s.root}><StatusBar barStyle="light-content" backgroundColor={C.bg} /><View style={s.shell}>
     {desktop && <View style={s.sidebar}>
       <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 20 }}>
-        <View style={s.brand}><View style={s.brandMark}><Icon name="aperture" color={C.bg} size={25} /></View><Text style={s.brandText}>frame<Text style={{ color: C.accent }}>.</Text></Text></View>
+        <View style={s.brand}><View style={s.brandMark}><Icon name="aperture" color={C.bg} size={25} /></View><Text style={s.brandText}>MoWe<Text style={{ color: C.accent }}>.</Text></Text></View>
         {nav()}
       </ScrollView>
       <View style={[s.row, s.profile]}>
@@ -399,7 +399,7 @@ function Frame({ userId, email }: { userId: string; email?: string }) {
     <View style={s.main}>
       {!desktop && <View style={[s.row, s.mobileHeader]}>
         <Icon name="aperture" color={C.accent} size={27} />
-        <Text style={[s.brandText, { fontSize: 26 }]}>frame.</Text>
+        <Text style={[s.brandText, { fontSize: 26 }]}>MoWe<Text style={{ color: C.accent }}>.</Text></Text>
         <Pressable accessibilityRole="button" accessibilityLabel="My account" accessibilityState={{ expanded: accountOpen }}
           onPress={() => setAccountOpen(true)} style={s.accountButton}>
           {({ pressed }) => <View style={[s.avatar, (pressed || accountOpen) && { borderColor: C.accent }]}>
